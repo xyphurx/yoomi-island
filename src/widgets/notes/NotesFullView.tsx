@@ -26,7 +26,7 @@ import { notesOpenDir } from './notesApi';
 import {
   createBlankNote,
   removeNote,
-  selectNote,
+  selectNoteById,
   updateNote,
   useNotesStore,
 } from './notesStore';
@@ -57,7 +57,7 @@ interface DraftState {
 
 const AUTOSAVE_DELAY_MS = 450;
 
-export function NotesFullView({ onNotify }: WidgetViewProps) {
+export function NotesFullView({ selectedNoteId, onNotify }: WidgetViewProps) {
   const { notes, selectedId, loading, saving } = useNotesStore();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -83,7 +83,14 @@ export function NotesFullView({ onNotify }: WidgetViewProps) {
   const deleteConfirmTimerRef = useRef<number | null>(null);
 
   const loadedNoteIdRef = useRef<string | null>(null);
+  const loadedUpdatedAtRef = useRef<string | null>(null);
   const draftRef = useRef<DraftState | null>(null);
+
+  useEffect(() => {
+    if (selectedNoteId) {
+      selectNoteById(selectedNoteId);
+    }
+  }, [selectedNoteId]);
 
   const activeNote = useMemo(() => {
     if (notes.length === 0) return null;
@@ -136,11 +143,22 @@ export function NotesFullView({ onNotify }: WidgetViewProps) {
     const nextId = activeNote?.id ?? null;
 
     if (loadedNoteIdRef.current === nextId) {
-      // Same note: keep pinned state synced if changed externally while clean
+      // Same note: sync external changes from the main island window when local draft is clean
       if (activeNote && draftRef.current && !draftRef.current.dirty) {
-        if (activeNote.pinned !== draftRef.current.pinned) {
+        if (activeNote.updatedAt !== loadedUpdatedAtRef.current) {
+          loadedUpdatedAtRef.current = activeNote.updatedAt;
+          setDraftTitle(activeNote.title);
+          setDraftContent(activeNote.content);
           setDraftPinned(activeNote.pinned);
-          draftRef.current.pinned = activeNote.pinned;
+          setDraftTags(activeNote.tags);
+          draftRef.current = {
+            id: activeNote.id,
+            title: activeNote.title,
+            content: activeNote.content,
+            pinned: activeNote.pinned,
+            tags: [...activeNote.tags],
+            dirty: false,
+          };
         }
       }
       return;
@@ -152,6 +170,7 @@ export function NotesFullView({ onNotify }: WidgetViewProps) {
     }
 
     loadedNoteIdRef.current = nextId;
+    loadedUpdatedAtRef.current = activeNote?.updatedAt ?? null;
     setConfirmDeleteId(null);
     setTagInput('');
 
@@ -228,7 +247,7 @@ export function NotesFullView({ onNotify }: WidgetViewProps) {
   const handleSelectNote = async (id: string) => {
     if (id === activeNote?.id) return;
     await flushDraft();
-    selectNote(id);
+    selectNoteById(id);
   };
 
   const handleTogglePin = () => {
@@ -774,3 +793,5 @@ export function NotesFullView({ onNotify }: WidgetViewProps) {
     </div>
   );
 }
+
+export default NotesFullView;

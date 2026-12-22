@@ -4,6 +4,15 @@ version = "0.1.0"
 description = "Yoomi Island - Lightweight Dynamic Island Desktop Workbench"
 authors = ["Yoomi Island"]
 edition = "2021"
+default-run = "yoomi-island"
+
+[[bin]]
+name = "yoomi-island"
+path = "src/main.rs"
+
+[[bin]]
+name = "yoomi-cli"
+path = "src/bin/yoomi-cli.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

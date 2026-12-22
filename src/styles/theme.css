@@ -22,6 +22,8 @@
 
   --di-surface: rgb(236 245 255 / 82%);
   --di-surface-solid: rgb(246 250 255 / 95%);
+  --di-wb-bg: #f4f8fe;
+  --di-wb-sidebar: #eaf2fc;
   --di-card-bg: rgb(225 239 255 / 62%);
   --di-input-bg: rgb(255 255 255 / 82%);
 
@@ -59,6 +61,8 @@
 
   --di-surface: rgb(18 30 48 / 78%);
   --di-surface-solid: rgb(22 35 55 / 95%);
+  --di-wb-bg: #101b2b;
+  --di-wb-sidebar: #0c1522;
   --di-card-bg: rgb(24 38 58 / 64%);
   --di-input-bg: rgb(13 21 34 / 70%);
 
@@ -112,11 +116,72 @@ body,
   background: transparent;
 }
 
-/* Inside Tauri: 100% transparent frameless window */
-html[data-env="tauri"],
-html[data-env="tauri"] body,
-html[data-env="tauri"] #root {
+/* Inside Tauri main island: 100% transparent frameless window */
+html[data-env="tauri"]:not([data-window="workbench"]),
+html[data-env="tauri"]:not([data-window="workbench"]) body,
+html[data-env="tauri"]:not([data-window="workbench"]) #root {
   background: transparent !important;
+}
+
+/* Inside Tauri standalone workbench: opaque elevated theme canvas (never transparent/black!) */
+html[data-window="workbench"],
+html[data-window="workbench"] body,
+html[data-window="workbench"] #root {
+  background-color: var(--di-wb-bg) !important;
+}
+
+/* Eager boot placeholder & error boundary styles for standalone Workbench before lazy chunk arrives */
+.wb-boot-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--di-wb-bg);
+  color: var(--di-text-dim);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.wb-error-fallback {
+  width: 100%;
+  height: 100%;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background-color: var(--di-wb-bg);
+  color: var(--di-text);
+  text-align: center;
+}
+
+.wb-error-fallback__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.wb-error-fallback__msg {
+  margin: 0;
+  max-width: 480px;
+  font-family: var(--di-font-mono);
+  font-size: 11.5px;
+  color: var(--di-text-dim);
+  word-break: break-word;
+}
+
+.wb-error-fallback__btn {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: 1px solid var(--di-border);
+  background: var(--di-accent);
+  color: var(--di-on-accent, #ffffff);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 /* Browser Preview Wallpapers: Forest Green / Pure White / Midnight Blue */

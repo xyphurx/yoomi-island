@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_bridge;
 mod desktop;
 mod notes;
 mod settings;
 mod tray;
+mod workbench;
 
 use serde::Serialize;
 use std::sync::Mutex;
@@ -24,6 +26,8 @@ fn main() {
         ))
         .manage(desktop::DesktopStateHandle::new())
         .manage(tray::TrayState::new())
+        .manage(workbench::WorkbenchRouteState::new())
+        .manage(ai_bridge::AiBridgeState::new())
         .setup(|app| {
             let handle = app.handle();
 
@@ -34,7 +38,7 @@ fn main() {
             // Ensure default local Markdown notes directory & welcome seed note exist
             notes::init_notes_dir(handle);
 
-            // Position the frameless transparent island horizontally centered on primary rcWork (y = rcWork.top)
+            // Position the frameless transparent 600x340 island horizontally centered on primary rcWork (y = rcWork.top)
             if let Some(window) = app.get_webview_window("main") {
                 desktop::position_window_top_center(&window);
             }
@@ -42,26 +46,36 @@ fn main() {
             // Build system tray icon & menu
             tray::setup_tray(handle)?;
 
-            // Start lightweight background cursor / click-through / fullscreen / outside-click watcher
+            // Start lightweight background cursor / click-through / fullscreen / backdrop-color watcher
             desktop::start_desktop_watcher(handle.clone());
+
+            // Start local 127.0.0.1 Bearer-authenticated AI & MCP control bridge
+            ai_bridge::start_ai_bridge(handle.clone());
 
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Keep Yoomi Island alive in the tray instead of exiting on accidental window close
+            // Keep resident "main" island alive in tray, while letting on-demand "workbench" destroy itself & release RAM on close!
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.emit(
-                    "island:tray-action",
-                    CloseActionPayload {
-                        action: "collapse".to_string(),
-                    },
-                );
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.emit(
+                        "island:tray-action",
+                        CloseActionPayload {
+                            action: "collapse".to_string(),
+                        },
+                    );
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
             desktop::set_hit_rect,
             desktop::get_desktop_state,
+            workbench::open_workbench,
+            workbench::get_workbench_route,
+            ai_bridge::get_ai_bridge_info,
+            ai_bridge::configure_antigravity_mcp,
+            ai_bridge::test_ai_notify,
             settings::get_settings,
             settings::save_settings,
             settings::set_autostart,

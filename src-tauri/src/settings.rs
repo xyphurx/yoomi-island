@@ -24,6 +24,10 @@ fn default_fullscreen_hide() -> bool {
     true
 }
 
+fn default_ai_bridge_enabled() -> bool {
+    true
+}
+
 pub fn default_notes_dir() -> String {
     let base = dirs::document_dir()
         .or_else(dirs::home_dir)
@@ -51,6 +55,8 @@ pub struct AppSettings {
     pub autostart: bool,
     #[serde(default = "default_notes_dir")]
     pub notes_dir: String,
+    #[serde(default = "default_ai_bridge_enabled")]
+    pub ai_bridge_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -63,6 +69,7 @@ impl Default for AppSettings {
             fullscreen_hide: default_fullscreen_hide(),
             autostart: false,
             notes_dir: default_notes_dir(),
+            ai_bridge_enabled: default_ai_bridge_enabled(),
         }
     }
 }
@@ -85,14 +92,16 @@ impl AppSettings {
 
 pub struct SettingsState(pub Mutex<AppSettings>);
 
-fn settings_file_path(app: &AppHandle) -> PathBuf {
-    let dir = app
-        .path()
+pub fn app_config_dir_path(app: &AppHandle) -> PathBuf {
+    app.path()
         .app_config_dir()
         .ok()
         .or_else(|| dirs::config_dir().map(|d| d.join("xyz.umili.yoomi-island")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    dir.join(SETTINGS_FILE_NAME)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn settings_file_path(app: &AppHandle) -> PathBuf {
+    app_config_dir_path(app).join(SETTINGS_FILE_NAME)
 }
 
 fn upgrade_loaded_settings(mut loaded: AppSettings) -> (AppSettings, bool) {
@@ -190,9 +199,36 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<bool, String> {
 
     persist_settings_to_disk(app, &updated)?;
     crate::tray::sync_autostart_check(app, actual);
+    let _ = app.emit("app:settings-changed", &updated);
     let _ = app.emit("island:settings-changed", &updated);
 
     Ok(actual)
+}
+
+pub fn set_theme_mode_internal(app: &AppHandle, theme_mode: &str) -> Result<AppSettings, String> {
+    let mode = theme_mode.trim();
+    if !matches!(mode, "chameleon" | "auto-time" | "system" | "light" | "dark") {
+        return Err(format!(
+            "Invalid themeMode '{mode}' (expected chameleon | auto-time | system | light | dark)"
+        ));
+    }
+
+    let mut updated = current_settings(app);
+    updated.theme_mode = mode.to_string();
+    updated.schema_version = CURRENT_SCHEMA_VERSION;
+    updated.sanitize();
+
+    persist_settings_to_disk(app, &updated)?;
+
+    if let Some(state) = app.try_state::<SettingsState>() {
+        if let Ok(mut guard) = state.0.lock() {
+            *guard = updated.clone();
+        }
+    }
+
+    let _ = app.emit("app:settings-changed", &updated);
+    let _ = app.emit("island:settings-changed", &updated);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -229,6 +265,7 @@ pub fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String
         }
     }
 
+    let _ = app.emit("app:settings-changed", &settings);
     let _ = app.emit("island:settings-changed", &settings);
     Ok(())
 }
@@ -274,5 +311,6 @@ mod tests {
         assert!(!migrated_v2);
         assert_eq!(kept.schema_version, 2);
         assert_eq!(kept.theme_mode, "dark");
+        assert!(kept.ai_bridge_enabled);
     }
 }

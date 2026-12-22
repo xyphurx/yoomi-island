@@ -31,6 +31,8 @@ export interface ChameleonPalette {
 const CHAMELEON_VAR_KEYS = [
   '--di-surface',
   '--di-surface-solid',
+  '--di-wb-bg',
+  '--di-wb-sidebar',
   '--di-card-bg',
   '--di-input-bg',
   '--di-text',
@@ -96,6 +98,8 @@ export function computeChameleonPalette(r: number, g: number, b: number): Chamel
       vars: {
         '--di-surface': 'rgba(228, 242, 255, 0.76)',
         '--di-surface-solid': 'rgba(240, 248, 255, 0.94)',
+        '--di-wb-bg': '#f3f8ff',
+        '--di-wb-sidebar': '#e7f1fd',
         '--di-card-bg': 'rgba(216, 235, 255, 0.55)',
         '--di-input-bg': 'rgba(255, 255, 255, 0.78)',
         '--di-accent': '#2b7de9',
@@ -134,6 +138,8 @@ export function computeChameleonPalette(r: number, g: number, b: number): Chamel
         vars: {
           '--di-surface': `hsla(${targetH}, 46%, ${surfL}%, 0.70)`,
           '--di-surface-solid': `hsla(${targetH}, 44%, 18%, 0.94)`,
+          '--di-wb-bg': `hsl(${targetH}, 42%, 13%)`,
+          '--di-wb-sidebar': `hsl(${targetH}, 44%, 10.5%)`,
           '--di-card-bg': `hsla(${targetH}, 40%, 23%, 0.58)`,
           '--di-input-bg': `hsla(${targetH}, 45%, 13%, 0.66)`,
           '--di-accent': `hsl(${accentH}, 90%, 74%)`,
@@ -165,6 +171,8 @@ export function computeChameleonPalette(r: number, g: number, b: number): Chamel
       vars: {
         '--di-surface': `hsla(${targetH}, 62%, 93%, 0.76)`,
         '--di-surface-solid': `hsla(${targetH}, 58%, 96%, 0.94)`,
+        '--di-wb-bg': `hsl(${targetH}, 52%, 95.5%)`,
+        '--di-wb-sidebar': `hsl(${targetH}, 48%, 92%)`,
         '--di-card-bg': `hsla(${targetH}, 56%, 89%, 0.58)`,
         '--di-input-bg': `hsla(${targetH}, 60%, 98%, 0.78)`,
         '--di-accent': `hsl(${accentH}, 78%, 38%)`,
@@ -219,6 +227,8 @@ export function computeChameleonPalette(r: number, g: number, b: number): Chamel
       vars: {
         '--di-surface': `hsla(${blendedH}, ${Math.min(58, sat + 14)}%, 94%, 0.76)`,
         '--di-surface-solid': `hsla(${blendedH}, ${Math.min(54, sat + 10)}%, 97%, 0.94)`,
+        '--di-wb-bg': `hsl(${blendedH}, ${Math.min(48, sat + 10)}%, 95.5%)`,
+        '--di-wb-sidebar': `hsl(${blendedH}, ${Math.min(46, sat + 8)}%, 92%)`,
         '--di-card-bg': `hsla(${blendedH}, ${Math.min(52, sat + 10)}%, 90%, 0.56)`,
         '--di-input-bg': `hsla(${blendedH}, ${Math.min(50, sat + 8)}%, 99%, 0.78)`,
         '--di-accent': `hsl(${blendedH}, 76%, 44%)`,
@@ -249,6 +259,8 @@ export function computeChameleonPalette(r: number, g: number, b: number): Chamel
     vars: {
       '--di-surface': `hsla(${blendedH}, ${sat}%, ${surfL}%, 0.72)`,
       '--di-surface-solid': `hsla(${blendedH}, ${sat}%, ${Math.min(24, surfL + 3)}%, 0.94)`,
+      '--di-wb-bg': `hsl(${blendedH}, ${sat}%, 12.5%)`,
+      '--di-wb-sidebar': `hsl(${blendedH}, ${sat}%, 10%)`,
       '--di-card-bg': `hsla(${blendedH}, ${Math.max(24, sat - 4)}%, ${Math.min(28, surfL + 6)}%, 0.58)`,
       '--di-input-bg': `hsla(${blendedH}, ${sat}%, ${Math.max(10, surfL - 4)}%, 0.66)`,
       '--di-accent': `hsl(${blendedH}, 88%, 75%)`,
@@ -278,6 +290,11 @@ export function applyChameleonPaletteToDocument(palette: ChameleonPalette): void
   root.dataset.chameleon = 'true';
   for (const [key, val] of Object.entries(palette.vars)) {
     root.style.setProperty(key, val);
+  }
+  try {
+    localStorage.setItem('yoomi_last_resolved_theme', palette.resolvedTheme);
+  } catch {
+    // Ignore storage errors
   }
 }
 

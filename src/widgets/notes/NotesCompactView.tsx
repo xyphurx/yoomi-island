@@ -15,7 +15,7 @@ import {
 } from './icons';
 import {
   createQuickNote,
-  selectNote,
+  selectNoteById,
   toggleNotePin,
   useNotesStore,
 } from './notesStore';
@@ -27,7 +27,7 @@ import {
 } from './notesUtils';
 
 export function NotesCompactView({
-  onRequestState,
+  onOpenWorkbench,
   onNotify,
 }: WidgetViewProps) {
   const { notes, loading } = useNotesStore();
@@ -124,9 +124,11 @@ export function NotesCompactView({
     }
   };
 
-  const handleOpenInFull = (id: string) => {
-    selectNote(id);
-    onRequestState('full');
+  const handleOpenInWorkbench = (id?: string) => {
+    if (id) {
+      selectNoteById(id);
+    }
+    onOpenWorkbench?.('notes', id);
   };
 
   const canSubmit = quickText.trim().length > 0;
@@ -175,7 +177,7 @@ export function NotesCompactView({
         <button
           type="button"
           className="yn-text-link"
-          onClick={() => onRequestState('full')}
+          onClick={() => handleOpenInWorkbench()}
         >
           进入工作台 →
         </button>
@@ -202,11 +204,11 @@ export function NotesCompactView({
                 role="button"
                 tabIndex={0}
                 className={`yn-compact-card ${note.pinned ? 'is-pinned' : ''}`}
-                onClick={() => handleOpenInFull(note.id)}
+                onClick={() => handleOpenInWorkbench(note.id)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    handleOpenInFull(note.id);
+                    handleOpenInWorkbench(note.id);
                   }
                 }}
               >

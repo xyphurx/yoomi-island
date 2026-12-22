@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
+import { onNotesChangedEvent } from '../../lib/tauriBridge';
 import {
   notesDelete,
   notesList,
@@ -28,7 +29,26 @@ type Listener = () => void;
 const listeners = new Set<Listener>();
 const noteVersions = new Map<string, number>();
 const resolvedTempIds = new Map<string, string>();
+const BROWSER_NOTES_EVENT = 'yoomi:browser-notes-changed';
+
 let loadPromise: Promise<void> | null = null;
+let syncWatcherInstalled = false;
+let inFlightLocalMutations = 0;
+
+function beginLocalMutation(): void {
+  inFlightLocalMutations += 1;
+}
+
+function endLocalMutation(): void {
+  window.setTimeout(() => {
+    inFlightLocalMutations = Math.max(0, inFlightLocalMutations - 1);
+  }, 90);
+}
+
+function notifyBrowserNotesChanged(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(BROWSER_NOTES_EVENT));
+}
 
 function resolveId(id: string): string {
   return resolvedTempIds.get(id) ?? id;
@@ -61,7 +81,30 @@ function bumpVersion(id: string): number {
   return next;
 }
 
+function ensureCrossWindowSyncInstalled(): void {
+  if (syncWatcherInstalled || typeof window === 'undefined') return;
+  syncWatcherInstalled = true;
+
+  // Tauri native cross-window sync ("notes:changed" emitted by src-tauri on save/delete)
+  onNotesChangedEvent(() => {
+    if (inFlightLocalMutations > 0) return;
+    void refreshNotes();
+  });
+
+  // Browser preview multi-instance / storage sync
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'yoomi_island_notes_v1') {
+      void refreshNotes();
+    }
+  });
+  window.addEventListener(BROWSER_NOTES_EVENT, () => {
+    if (inFlightLocalMutations > 0) return;
+    void refreshNotes();
+  });
+}
+
 export function subscribeNotes(listener: Listener): () => void {
+  ensureCrossWindowSyncInstalled();
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -73,6 +116,7 @@ export function getNotesSnapshot(): NotesStoreSnapshot {
 }
 
 export async function ensureNotesLoaded(): Promise<void> {
+  ensureCrossWindowSyncInstalled();
   if (state.loaded) return;
   if (loadPromise) return loadPromise;
 
@@ -117,10 +161,19 @@ export async function refreshNotes(): Promise<void> {
   }
 }
 
-export function selectNote(id: string | null): void {
-  if (state.selectedId === id) return;
-  setState({ selectedId: id });
+export function selectNoteById(id: string | null): void {
+  const effective = id ? resolveId(id) : null;
+  if (state.selectedId !== effective) {
+    setState({ selectedId: effective });
+  }
+  if (!state.loaded) {
+    void ensureNotesLoaded();
+  } else if (effective && !state.notes.some((n) => n.id === effective)) {
+    void refreshNotes();
+  }
 }
+
+export const selectNote = selectNoteById;
 
 export async function createQuickNote(
   rawText: string,
@@ -151,6 +204,7 @@ export async function createQuickNote(
     error: null,
   });
 
+  beginLocalMutation();
   try {
     const saved = await notesSave({
       title,
@@ -169,6 +223,7 @@ export async function createQuickNote(
       saving: false,
       lastSavedAt: Date.now(),
     });
+    notifyBrowserNotesChanged();
     return saved;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '保存便签失败';
@@ -179,6 +234,8 @@ export async function createQuickNote(
       error: msg,
     });
     return null;
+  } finally {
+    endLocalMutation();
   }
 }
 
@@ -186,6 +243,7 @@ export async function createBlankNote(initialTag?: string): Promise<NoteItem | n
   const tags = initialTag ? [initialTag] : [];
   setState({ saving: true, error: null });
 
+  beginLocalMutation();
   try {
     const saved = await notesSave({
       title: '',
@@ -203,6 +261,7 @@ export async function createBlankNote(initialTag?: string): Promise<NoteItem | n
       saving: false,
       lastSavedAt: Date.now(),
     });
+    notifyBrowserNotesChanged();
     return saved;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '新建便签失败';
@@ -211,6 +270,8 @@ export async function createBlankNote(initialTag?: string): Promise<NoteItem | n
       error: msg,
     });
     return null;
+  } finally {
+    endLocalMutation();
   }
 }
 
@@ -242,6 +303,7 @@ export async function updateNote(
     error: null,
   });
 
+  beginLocalMutation();
   try {
     const payload: NoteSaveInput = effectiveId.startsWith('temp-')
       ? {
@@ -279,11 +341,14 @@ export async function updateNote(
       saving: false,
       lastSavedAt: Date.now(),
     });
+    notifyBrowserNotesChanged();
     return saved;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '自动保存失败';
     setState({ saving: false, error: msg });
     return null;
+  } finally {
+    endLocalMutation();
   }
 }
 
@@ -339,8 +404,10 @@ export async function removeNote(id: string): Promise<boolean> {
     return true;
   }
 
+  beginLocalMutation();
   try {
     await notesDelete(id);
+    notifyBrowserNotesChanged();
     return true;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : '删除便签失败';
@@ -350,6 +417,8 @@ export async function removeNote(id: string): Promise<boolean> {
       error: msg,
     });
     return false;
+  } finally {
+    endLocalMutation();
   }
 }
 

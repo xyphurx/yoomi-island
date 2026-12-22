@@ -9,13 +9,41 @@
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23141f30'/%3E%3Crect x='16' y='16' width='11' height='22' rx='5' fill='%2393c5fd'/%3E%3Crect x='37' y='16' width='11' height='22' rx='5' fill='%2393c5fd'/%3E%3Cpath d='M26 44 Q32 50 38 44' fill='none' stroke='%23e2ecf8' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E"
     />
+    <style>
+      html[data-window="workbench"],
+      html[data-window="workbench"] body,
+      html[data-window="workbench"] #root {
+        background-color: var(--di-wb-bg, #f4f8fe);
+      }
+      html[data-window="workbench"][data-theme="dark"],
+      html[data-window="workbench"][data-theme="dark"] body,
+      html[data-window="workbench"][data-theme="dark"] #root {
+        background-color: var(--di-wb-bg, #101b2b);
+      }
+    </style>
     <script>
       (function () {
         try {
           var isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-          document.documentElement.dataset.env = isTauri ? 'tauri' : 'browser';
+          var root = document.documentElement;
+          root.dataset.env = isTauri ? 'tauri' : 'browser';
+
+          var wbRoute = window.__YOOMI_WORKBENCH_ROUTE__;
+          var internals = window.__TAURI_INTERNALS__;
+          var winLabel =
+            internals &&
+            internals.metadata &&
+            internals.metadata.currentWindow &&
+            internals.metadata.currentWindow.label;
+          var isWorkbench =
+            (wbRoute && wbRoute.window === 'workbench') ||
+            new URLSearchParams(window.location.search).get('window') === 'workbench' ||
+            winLabel === 'workbench';
+          root.dataset.window = isWorkbench ? 'workbench' : 'island';
+
           var raw = localStorage.getItem('yoomi_island_settings_v1');
-          var mode = 'auto-time';
+          var lastResolved = localStorage.getItem('yoomi_last_resolved_theme');
+          var mode = 'chameleon';
           var dayStart = 7;
           var nightStart = 19;
           if (raw) {
@@ -29,13 +57,18 @@
             resolved = 'dark';
           } else if (mode === 'light') {
             resolved = 'light';
+          } else if (mode === 'chameleon' && (lastResolved === 'dark' || lastResolved === 'light')) {
+            resolved = lastResolved;
           } else if (mode === 'system') {
-            resolved = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+            resolved =
+              window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light';
           } else {
             var h = new Date().getHours();
             resolved = h >= dayStart && h < nightStart ? 'light' : 'dark';
           }
-          document.documentElement.dataset.theme = resolved;
+          root.dataset.theme = resolved;
         } catch (e) {}
       })();
     </script>

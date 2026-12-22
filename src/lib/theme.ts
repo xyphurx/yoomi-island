@@ -36,6 +36,11 @@ export function resolveTheme(
 export function applyThemeToDocument(theme: ResolvedTheme): void {
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem('yoomi_last_resolved_theme', theme);
+    } catch {
+      // Ignore storage errors
+    }
   }
 }
 

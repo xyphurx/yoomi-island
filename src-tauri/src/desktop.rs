@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, WebviewWindow};
 
-const DEFAULT_WINDOW_WIDTH: f64 = 920.0;
-const DEFAULT_WINDOW_HEIGHT: f64 = 640.0;
+const DEFAULT_WINDOW_WIDTH: f64 = 600.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 340.0;
 const DEFAULT_BACKDROP_RGB: [u8; 3] = [44, 72, 66];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,10 +24,10 @@ pub struct HitRect {
 impl Default for HitRect {
     fn default() -> Self {
         Self {
-            x: 376.0,
-            y: 6.0,
-            width: 168.0,
-            height: 40.0,
+            x: 204.0,
+            y: 0.0,
+            width: 192.0,
+            height: 52.0,
             interactive: true,
             pinned: false,
             expanded: false,
@@ -309,6 +309,24 @@ pub fn set_hit_rect(app: AppHandle, rect: HitRect) {
     }
 }
 
+pub fn current_backdrop_rgb(app: &AppHandle) -> [u8; 3] {
+    if let Some(handle) = app.try_state::<DesktopStateHandle>() {
+        if let Ok(guard) = handle.data.lock() {
+            return guard.backdrop_rgb;
+        }
+    }
+    DEFAULT_BACKDROP_RGB
+}
+
+pub fn current_is_fullscreen(app: &AppHandle) -> bool {
+    if let Some(handle) = app.try_state::<DesktopStateHandle>() {
+        if let Ok(guard) = handle.data.lock() {
+            return guard.is_fullscreen;
+        }
+    }
+    false
+}
+
 #[tauri::command]
 pub fn get_desktop_state(app: AppHandle) -> DesktopState {
     let handle = app.state::<DesktopStateHandle>();
@@ -349,7 +367,7 @@ pub fn start_desktop_watcher(app: AppHandle) {
 
         #[cfg(target_os = "windows")]
         {
-            let initial_fs = detect_windows_fullscreen().unwrap_or(false);
+            let initial_fs = detect_windows_fullscreen(&app).unwrap_or(false);
             let pos_info = position_window_for_mode(&window, initial_fs);
             let scale = window
                 .scale_factor()
@@ -583,7 +601,7 @@ fn run_windows_watcher(
         // 2. Fullscreen foreground window detection every ~250ms
         if last_fs_check.elapsed() >= Duration::from_millis(250) {
             last_fs_check = Instant::now();
-            if let Some(is_fs) = detect_windows_fullscreen() {
+            if let Some(is_fs) = detect_windows_fullscreen(&app) {
                 if is_fs != last_fullscreen {
                     last_fullscreen = is_fs;
                     // Immediately snap window y to rcMonitor.top (0) in fullscreen or rcWork.top on exit
@@ -709,7 +727,7 @@ fn sample_backdrop_rgb_gdi(
     let (rx, ry, rw, rh) = if rect.width > 1.0 && rect.height > 1.0 {
         (rect.x, rect.y, rect.width, rect.height)
     } else {
-        (376.0, 6.0, 168.0, 40.0)
+        (216.0, 6.0, 168.0, 40.0)
     };
 
     let min_y = if !is_fullscreen && (bounds.mon_bottom - bounds.work_top) >= STRIP_H {
@@ -901,11 +919,12 @@ fn query_process_exe_name(pid: u32) -> Option<String> {
 }
 
 /// Returns `Some(true)` if a foreground fullscreen app is active, `Some(false)` if not,
-/// or `None` if foreground belongs to our own process (keep previous fullscreen state).
+/// or `None` if foreground is our resident `"main"` island window (keep previous fullscreen state).
+/// If foreground is our independent `"workbench"` window, returns `Some(false)`.
 #[cfg(target_os = "windows")]
-fn detect_windows_fullscreen() -> Option<bool> {
+fn detect_windows_fullscreen(app: &AppHandle) -> Option<bool> {
     use std::mem::size_of;
-    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -940,11 +959,16 @@ fn detect_windows_fullscreen() -> Option<bool> {
             return Some(false);
         }
 
-        // Ignore our own process windows without prematurely dropping fullscreen state
+        // Distinguish our resident "main" island window vs on-demand "workbench" window
         let mut fg_pid: u32 = 0;
         GetWindowThreadProcessId(fg, &mut fg_pid);
         if fg_pid == std::process::id() {
-            return None;
+            let is_main = app
+                .get_webview_window("main")
+                .and_then(|w| w.hwnd().ok())
+                .map(|h| (h.0 as HWND) == fg)
+                .unwrap_or(false);
+            return if is_main { None } else { Some(false) };
         }
 
         if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
@@ -1057,18 +1081,18 @@ mod tests {
             work_right: 1920,
             work_bottom: 1080,
         };
-        assert_eq!(compute_target_window_pos(&bounds, 920, false), (500, 24));
-        assert_eq!(compute_target_window_pos(&bounds, 920, true), (500, 0));
+        assert_eq!(compute_target_window_pos(&bounds, 600, false), (660, 24));
+        assert_eq!(compute_target_window_pos(&bounds, 600, true), (660, 0));
     }
 
     #[test]
     fn proximity_box_filters_far_cursor() {
-        let rect = HitRect::default(); // x=376, y=6, w=168, h=40
-        assert!(is_cursor_near_island(460.0, 25.0, false, true, &rect));
-        assert!(is_cursor_near_island(200.0, 120.0, false, false, &rect));
-        assert!(!is_cursor_near_island(100.0, 25.0, false, false, &rect));
-        assert!(!is_cursor_near_island(460.0, 400.0, false, false, &rect));
-        assert!(is_cursor_near_island(460.0, 400.0, true, false, &rect));
+        let rect = HitRect::default(); // x=204, y=0, w=192, h=52
+        assert!(is_cursor_near_island(300.0, 25.0, false, true, &rect));
+        assert!(is_cursor_near_island(40.0, 120.0, false, false, &rect));
+        assert!(!is_cursor_near_island(-50.0, 25.0, false, false, &rect));
+        assert!(!is_cursor_near_island(300.0, 400.0, false, false, &rect));
+        assert!(is_cursor_near_island(300.0, 400.0, true, false, &rect));
     }
 
     #[cfg(target_os = "windows")]

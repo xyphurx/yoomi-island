@@ -14,8 +14,8 @@
       {
         "label": "main",
         "title": "Yoomi Island",
-        "width": 920,
-        "height": 640,
+        "width": 600,
+        "height": 340,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,

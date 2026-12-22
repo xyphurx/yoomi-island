@@ -11,10 +11,12 @@ import type { AppSettings, HitRect } from '../../lib/tauriBridge';
 import {
   getDesktopState,
   isTauriEnv,
+  onAiNotify,
   onCursorMove,
   onFullscreenChanged,
   onOutsideClick,
   onTrayAction,
+  openWorkbench,
   setHitRect,
 } from '../../lib/tauriBridge';
 import { getWidgetById, registeredWidgets } from '../../widgets/registry';
@@ -25,74 +27,81 @@ import {
   type CapsuleGeom,
 } from './notchPath';
 import { YoomiPet, type CursorSignal } from './YoomiPet';
-import { SettingsPanel } from './SettingsPanel';
 
 interface DynamicIslandProps {
   theme: ResolvedTheme;
-  chameleonLabel: string;
-  chameleonSwatch: string;
   settings: AppSettings;
-  onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onToggleAutostart: (enabled: boolean) => Promise<void>;
   /** Browser-only preview hooks (undefined inside Tauri). */
   previewFullscreen?: boolean;
   previewStateRequest?: { state: IslandState; seq: number } | null;
   onStateReport?: (state: IslandState) => void;
 }
 
-function getTargetGeom(state: IslandState, miniHovered: boolean): CapsuleGeom {
+function getTargetGeom(
+  state: IslandState,
+  miniHovered: boolean,
+  hasMiniToast = false
+): CapsuleGeom {
   switch (state) {
     case 'fullscreen-strip':
       return { top: 0, w: 116, h: 6, r: 3 };
     case 'mini':
+      if (hasMiniToast) {
+        return miniHovered
+          ? { top: 6, w: 244, h: 42, r: 21 }
+          : { top: 6, w: 236, h: 40, r: 20 };
+      }
       return miniHovered
         ? { top: 6, w: 180, h: 42, r: 21 }
         : { top: 6, w: 168, h: 40, r: 20 };
     case 'compact':
-      return { top: 6, w: 548, h: 300, r: 24 };
-    case 'full':
-      return { top: 6, w: 840, h: 560, r: 26 };
+      return { top: 6, w: 548, h: 296, r: 24 };
   }
 }
 
-function computeHitRect(state: IslandState, pinned: boolean): HitRect {
+function computeHitRect(
+  state: IslandState,
+  pinned: boolean,
+  hasMiniToast = false
+): HitRect {
   switch (state) {
     case 'fullscreen-strip':
       return {
-        x: 386,
+        x: 226,
         y: 0,
         width: 148,
-        height: 16,
+        height: 14,
         interactive: true,
         pinned: false,
         expanded: false,
       };
     case 'mini':
+      if (hasMiniToast) {
+        return {
+          x: 174,
+          y: 0,
+          width: 252,
+          height: 52,
+          interactive: true,
+          pinned,
+          expanded: false,
+        };
+      }
       return {
-        x: 366,
-        y: 2,
-        width: 188,
-        height: 48,
+        x: 204,
+        y: 0,
+        width: 192,
+        height: 52,
         interactive: true,
         pinned,
         expanded: false,
       };
     case 'compact':
       return {
-        x: 184,
-        y: 4,
-        width: 552,
-        height: 306,
-        interactive: true,
-        pinned,
-        expanded: true,
-      };
-    case 'full':
-      return {
-        x: 38,
-        y: 4,
-        width: 844,
-        height: 566,
+        x: 18,
+        y: 0,
+        width: 564,
+        height: 312,
         interactive: true,
         pinned,
         expanded: true,
@@ -124,19 +133,6 @@ function NavIcon({ name }: { name: string }) {
       </svg>
     );
   }
-  if (name === 'settings') {
-    return (
-      <svg className="di-nav__icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.35" />
-        <path
-          d="M8 2.25v1.4M8 12.35v1.4M2.25 8h1.4M12.35 8h1.4M3.93 3.93l1 1M11.07 11.07l1 1M12.07 3.93l-1 1M4.93 11.07l-1 1"
-          stroke="currentColor"
-          strokeWidth="1.35"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
   return (
     <svg className="di-nav__icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" strokeWidth="1.3" />
@@ -149,17 +145,13 @@ function NavIcon({ name }: { name: string }) {
 
 export function DynamicIsland({
   theme,
-  chameleonLabel,
-  chameleonSwatch,
   settings,
-  onUpdateSettings,
-  onToggleAutostart,
   previewFullscreen = false,
   previewStateRequest = null,
   onStateReport,
 }: DynamicIslandProps) {
   const inTauri = isTauriEnv();
-  const defaultTab = registeredWidgets[0]?.id ?? 'settings';
+  const defaultTab = registeredWidgets[0]?.id ?? 'notes';
 
   const [islandState, setIslandState] = useState<IslandState>('mini');
   const [activeTab, setActiveTab] = useState<string>(defaultTab);
@@ -174,7 +166,8 @@ export function DynamicIsland({
   );
 
   const isFullscreen = inTauri ? nativeFullscreen : previewFullscreen;
-  const isExpanded = islandState === 'compact' || islandState === 'full';
+  const isExpanded = islandState === 'compact';
+  const hasMiniToast = islandState === 'mini' && toast !== null;
 
   // Refs for single GPU-accelerated floating capsule & radial rim glow
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -185,6 +178,7 @@ export function DynamicIsland({
   const stateRef = useRef<IslandState>(islandState);
   const pinnedRef = useRef(pinned);
   const hoveredRef = useRef(isMiniHovered);
+  const toastActiveRef = useRef(toast !== null);
   const fullscreenRef = useRef(isFullscreen);
   const fullscreenHideRef = useRef(settings.fullscreenHide);
   const retractTimerRef = useRef<number>(0);
@@ -193,6 +187,7 @@ export function DynamicIsland({
   stateRef.current = islandState;
   pinnedRef.current = pinned;
   hoveredRef.current = isMiniHovered;
+  toastActiveRef.current = toast !== null;
   fullscreenRef.current = isFullscreen;
   fullscreenHideRef.current = settings.fullscreenHide;
 
@@ -216,7 +211,7 @@ export function DynamicIsland({
     return () => window.clearTimeout(id);
   }, []);
 
-  // Sliding-pill nav refs
+  // Sliding-pill nav refs (widgets only — Settings now opens in standalone Workbench window!)
   const navTabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [pillStyle, setPillStyle] = useState<{ x: number; width: number; ready: boolean }>({
     x: 0,
@@ -225,10 +220,7 @@ export function DynamicIsland({
   });
 
   const navTabs = useMemo(
-    () => [
-      ...registeredWidgets.map((w) => ({ id: w.id, label: w.name, icon: w.icon })),
-      { id: 'settings', label: '设置', icon: 'settings' },
-    ],
+    () => registeredWidgets.map((w) => ({ id: w.id, label: w.name, icon: w.icon })),
     []
   );
 
@@ -271,21 +263,61 @@ export function DynamicIsland({
     handleRequestState(next);
   }, [handleRequestState]);
 
+  const handleOpenWorkbenchAndCollapse = useCallback(
+    (tab?: string, noteId?: string) => {
+      void openWorkbench(tab ?? activeTab, noteId);
+      collapseToRest();
+    },
+    [activeTab, collapseToRest]
+  );
+
   const handleNotify = useCallback(
-    (message: string, mood: 'happy' | 'love' | 'info' = 'happy') => {
+    (
+      message: string,
+      mood: 'happy' | 'love' | 'info' = 'happy',
+      durationMs?: number
+    ) => {
       if (notifyTimerRef.current) {
         window.clearTimeout(notifyTimerRef.current);
       }
+      const clampedDuration = Math.max(1500, Math.min(6000, durationMs ?? 2100));
       setToast({ message, mood });
       setPetMood(mood);
       notifyTimerRef.current = window.setTimeout(() => {
         notifyTimerRef.current = 0;
         setToast(null);
         setPetMood('idle');
-      }, 2100);
+        if (
+          stateRef.current === 'mini' &&
+          !hoveredRef.current &&
+          fullscreenRef.current &&
+          fullscreenHideRef.current
+        ) {
+          scheduleFullscreenRetract();
+        }
+      }, clampedDuration);
     },
-    []
+    [scheduleFullscreenRetract]
   );
+
+  // Live AI / MCP notification reaction ("island:ai-notify")
+  useEffect(() => {
+    return onAiNotify((payload) => {
+      const msg = payload.message?.trim();
+      if (!msg) return;
+      const mood =
+        payload.mood === 'love' || payload.mood === 'info' || payload.mood === 'happy'
+          ? payload.mood
+          : 'happy';
+      const duration = payload.durationMs ?? 2800;
+
+      if (stateRef.current === 'fullscreen-strip') {
+        clearRetractTimer();
+        setIslandState('mini');
+      }
+      handleNotify(msg, mood, duration);
+    });
+  }, [clearRetractTimer, handleNotify]);
 
   useEffect(() => {
     onStateReport?.(islandState);
@@ -297,22 +329,19 @@ export function DynamicIsland({
     handleRequestState(previewStateRequest.state);
   }, [previewStateRequest, handleRequestState]);
 
-  // Report HitRect to Rust whenever state or pin changes
+  // Report HitRect to Rust whenever state, pin, or mini-toast width changes
   useEffect(() => {
     if (!inTauri) return;
-    void setHitRect(computeHitRect(islandState, pinned));
-  }, [inTauri, islandState, pinned]);
+    void setHitRect(computeHitRect(islandState, pinned, hasMiniToast));
+  }, [inTauri, islandState, pinned, hasMiniToast]);
 
   // React to fullscreen status & fullscreenHide toggle
   useEffect(() => {
     clearRetractTimer();
     if (isFullscreen && settings.fullscreenHide) {
-      if (stateRef.current === 'mini' && !hoveredRef.current) {
+      if (stateRef.current === 'mini' && !hoveredRef.current && !toastActiveRef.current) {
         setIslandState('fullscreen-strip');
-      } else if (
-        (stateRef.current === 'compact' || stateRef.current === 'full') &&
-        !pinnedRef.current
-      ) {
+      } else if (stateRef.current === 'compact' && !pinnedRef.current) {
         setIslandState('fullscreen-strip');
       }
     } else if (stateRef.current === 'fullscreen-strip') {
@@ -329,7 +358,11 @@ export function DynamicIsland({
       insideHitRect?: boolean,
       explicitNearIsland?: boolean
     ) => {
-      const curGeom = getTargetGeom(stateRef.current, hoveredRef.current);
+      const curGeom = getTargetGeom(
+        stateRef.current,
+        hoveredRef.current,
+        stateRef.current === 'mini' && toastActiveRef.current
+      );
       const near =
         active &&
         (typeof explicitNearIsland === 'boolean'
@@ -405,27 +438,20 @@ export function DynamicIsland({
     });
 
     const unlistenOutside = onOutsideClick(() => {
-      if (
-        (stateRef.current === 'compact' || stateRef.current === 'full') &&
-        !pinnedRef.current
-      ) {
+      if (stateRef.current === 'compact' && !pinnedRef.current) {
         collapseToRest();
       }
     });
 
     const unlistenTray = onTrayAction((payload) => {
       if (payload.action === 'expand') {
-        setActiveTab((cur) =>
-          cur === 'settings' && registeredWidgets[0] ? registeredWidgets[0].id : cur
-        );
-        handleRequestState('full');
+        handleRequestState('compact');
       } else if (payload.action === 'collapse') {
         collapseToRest();
       } else if (payload.action === 'open-settings') {
-        setActiveTab('settings');
-        if (stateRef.current === 'mini' || stateRef.current === 'fullscreen-strip') {
-          handleRequestState('compact');
-        }
+        void openWorkbench('settings');
+      } else if (payload.action === 'open-workbench') {
+        void openWorkbench('notes');
       }
     });
 
@@ -453,16 +479,13 @@ export function DynamicIsland({
     };
 
     const handlePointerDown = (e: PointerEvent) => {
-      if (
-        (stateRef.current !== 'compact' && stateRef.current !== 'full') ||
-        pinnedRef.current
-      ) {
+      if (stateRef.current !== 'compact' || pinnedRef.current) {
         return;
       }
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (capsuleRef.current?.contains(target)) return;
-      if (target.closest('.di-preview-pill')) return;
+      if (target.closest('.di-preview-pill') || target.closest('.wb-preview-backdrop')) return;
       collapseToRest();
     };
 
@@ -480,11 +503,7 @@ export function DynamicIsland({
   // Escape collapses expanded unpinned island
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.key === 'Escape' &&
-        (stateRef.current === 'compact' || stateRef.current === 'full') &&
-        !pinnedRef.current
-      ) {
+      if (e.key === 'Escape' && stateRef.current === 'compact' && !pinnedRef.current) {
         collapseToRest();
       }
     };
@@ -545,7 +564,7 @@ export function DynamicIsland({
 
   useEffect(() => {
     const s = springRef.current;
-    s.target = getTargetGeom(islandState, isMiniHovered);
+    s.target = getTargetGeom(islandState, isMiniHovered, hasMiniToast);
 
     const stiffness = islandState === 'fullscreen-strip' ? 250 : 300;
     const damping = islandState === 'fullscreen-strip' ? 26 : 26.5;
@@ -599,7 +618,7 @@ export function DynamicIsland({
       s.lastTs = performance.now();
       s.rafId = window.requestAnimationFrame(step);
     }
-  }, [islandState, isMiniHovered, applyCapsuleFrame]);
+  }, [islandState, isMiniHovered, hasMiniToast, applyCapsuleFrame]);
 
   // Initial synchronous geometry paint on mount
   useLayoutEffect(() => {
@@ -632,7 +651,7 @@ export function DynamicIsland({
     return () => ro.disconnect();
   }, [activeTab, navTabs.length]);
 
-  const activeWidget = activeTab === 'settings' ? undefined : getWidgetById(activeTab);
+  const activeWidget = getWidgetById(activeTab) ?? registeredWidgets[0];
 
   const handleStripEnter = () => {
     clearRetractTimer();
@@ -679,7 +698,7 @@ export function DynamicIsland({
         {/* Cursor-tracking specular border rim glow */}
         <div ref={glowRef} className="di-capsule__glow" aria-hidden="true" />
 
-        {/* Mini Capsule View */}
+        {/* Mini Capsule View — strictly visibility:hidden when islandState !== 'mini' (zero ghosting!) */}
         <button
           type="button"
           className={`di-mini-hit ${islandState === 'mini' ? 'is-visible' : 'is-hidden'}`}
@@ -704,17 +723,15 @@ export function DynamicIsland({
             {toast && (
               <>
                 <span className={`di-mini-toast__dot di-mini-toast__dot--${toast.mood}`} />
-                <span>{toast.message}</span>
+                <span className="di-mini-toast__text">{toast.message}</span>
               </>
             )}
           </span>
         </button>
 
-        {/* Pre-mounted Expanded Panel (zero first-open DOM mount / layout hitch on Mini -> Compact) */}
+        {/* Pre-mounted Compact Panel (548 × 296) */}
         <div
-          className={`di-panel ${islandState === 'full' ? 'di-panel--full' : 'di-panel--compact'} ${
-            isExpanded ? 'is-expanded' : 'is-collapsed'
-          }`}
+          className={`di-panel ${isExpanded ? 'is-expanded' : 'is-collapsed'}`}
           inert={!isExpanded}
         >
           <header className="di-header">
@@ -731,9 +748,7 @@ export function DynamicIsland({
               >
                 <YoomiPet
                   cursorSignal={cursorSignal}
-                  anchorX={
-                    islandState === 'full' ? STAGE_CENTER_X - 375 : STAGE_CENTER_X - 235
-                  }
+                  anchorX={STAGE_CENTER_X - 235}
                   anchorY={30}
                   isHovered={isHeaderPetHovered}
                   mood={petMood}
@@ -743,8 +758,8 @@ export function DynamicIsland({
               </button>
             </div>
 
-            {/* Center column: Mathematically centered sliding-pill modular tabs */}
-            <nav className="di-nav" aria-label="灵动岛功能导航">
+            {/* Center column: Mathematically centered widget tabs (no Settings tab inside island) */}
+            <nav className="di-nav" aria-label="灵动岛快捷模块导航">
               <div
                 className="di-nav__pill"
                 style={{
@@ -755,7 +770,7 @@ export function DynamicIsland({
               />
               {navTabs.map((tab) => {
                 const active = activeTab === tab.id;
-                const widgetMod = tab.id === 'settings' ? undefined : getWidgetById(tab.id);
+                const widgetMod = getWidgetById(tab.id);
                 const Badge = widgetMod?.MiniBadge;
                 return (
                   <button
@@ -775,7 +790,7 @@ export function DynamicIsland({
               })}
             </nav>
 
-            {/* Right column: Pin lock & Compact/Full/Mini controls */}
+            {/* Right column: Pin toggle, Open Standalone Workbench, Open Settings */}
             <div className="di-header__actions">
               <button
                 type="button"
@@ -801,96 +816,62 @@ export function DynamicIsland({
                 </svg>
               </button>
 
-              {islandState !== 'full' ? (
-                <button
-                  type="button"
-                  className="di-icon-btn"
-                  title="展开工作台"
-                  aria-label="展开工作台"
-                  onClick={() => handleRequestState('full')}
-                >
-                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <path
-                      d="M9.5 2.75h3.75V6.5M6.5 13.25H2.75V9.5M13 3 9.25 6.75M3 13l3.75-3.75"
-                      stroke="currentColor"
-                      strokeWidth="1.35"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="di-icon-btn"
-                    title="收起为紧凑面板"
-                    aria-label="收起为紧凑面板"
-                    onClick={() => handleRequestState('compact')}
-                  >
-                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M6.5 2.75V6.5H2.75M9.5 13.25V9.5h3.75M6.25 6.25 2.75 2.75M9.75 9.75l3.5 3.5"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="di-icon-btn"
-                    title="收起为小精灵"
-                    aria-label="收起为小精灵"
-                    onClick={collapseToRest}
-                  >
-                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M4.25 9.75 8 6l3.75 3.75"
-                        stroke="currentColor"
-                        strokeWidth="1.45"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  </button>
-                </>
-              )}
+              <button
+                type="button"
+                className="di-icon-btn"
+                title="打开工作台"
+                aria-label="打开工作台"
+                onClick={() => handleOpenWorkbenchAndCollapse(activeTab)}
+              >
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M6.25 3.25H3.75A1.25 1.25 0 0 0 2.5 4.5v7.75a1.25 1.25 0 0 0 1.25 1.25h7.75a1.25 1.25 0 0 0 1.25-1.25V9.75"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinecap="round"
+                  />
+                  <path
+                    d="M9.25 2.5h4.25v4.25M13.25 2.75 7.5 8.5"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+
+              <button
+                type="button"
+                className="di-icon-btn"
+                title="设置"
+                aria-label="打开偏好设置"
+                onClick={() => handleOpenWorkbenchAndCollapse('settings')}
+              >
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="2.15" stroke="currentColor" strokeWidth="1.35" />
+                  <path
+                    d="M8 2.25v1.35M8 12.4v1.35M2.25 8h1.35M12.4 8h1.35M3.93 3.93l.96.96M11.11 11.11l.96.96M12.07 3.93l-.96.96M4.89 11.11l-.96.96"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
             </div>
           </header>
 
           <main className="di-body">
-            {activeTab === 'settings' ? (
-              <SettingsPanel
+            {activeWidget && (
+              <activeWidget.CompactView
                 islandState={islandState}
                 theme={theme}
-                chameleonLabel={chameleonLabel}
-                chameleonSwatch={chameleonSwatch}
-                settings={settings}
-                onUpdateSettings={onUpdateSettings}
-                onToggleAutostart={onToggleAutostart}
+                onRequestState={handleRequestState}
+                onOpenWorkbench={handleOpenWorkbenchAndCollapse}
                 onNotify={handleNotify}
               />
-            ) : activeWidget ? (
-              islandState === 'full' ? (
-                <activeWidget.FullView
-                  islandState={islandState}
-                  theme={theme}
-                  onRequestState={handleRequestState}
-                  onNotify={handleNotify}
-                />
-              ) : (
-                <activeWidget.CompactView
-                  islandState={islandState}
-                  theme={theme}
-                  onRequestState={handleRequestState}
-                  onNotify={handleNotify}
-                />
-              )
-            ) : null}
+            )}
 
-            {/* Subtle floating toast inside expanded panel */}
+            {/* Subtle floating toast inside compact panel */}
             <div className={`di-panel-toast ${toast ? 'is-visible' : ''}`} role="status">
               {toast && (
                 <>

@@ -2,7 +2,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -23,10 +23,15 @@ pub struct NoteItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteSaveInput {
+    #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub content: String,
+    #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -327,9 +332,8 @@ pub fn open_notes_dir(app: &AppHandle) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn notes_list(app: AppHandle) -> Result<Vec<NoteItem>, String> {
-    let dir = notes_dir_path(&app);
+pub fn list_notes_internal(app: &AppHandle) -> Result<Vec<NoteItem>, String> {
+    let dir = notes_dir_path(app);
     ensure_notes_dir_with_seed(&dir)?;
 
     let entries =
@@ -364,9 +368,8 @@ pub fn notes_list(app: AppHandle) -> Result<Vec<NoteItem>, String> {
     Ok(notes)
 }
 
-#[tauri::command]
-pub fn notes_save(app: AppHandle, note: NoteSaveInput) -> Result<NoteItem, String> {
-    let dir = notes_dir_path(&app);
+pub fn save_note_internal(app: &AppHandle, note: NoteSaveInput) -> Result<NoteItem, String> {
+    let dir = notes_dir_path(app);
     ensure_notes_dir_with_seed(&dir)?;
 
     let id = note
@@ -385,10 +388,17 @@ pub fn notes_save(app: AppHandle, note: NoteSaveInput) -> Result<NoteItem, Strin
         None
     };
 
+    let trimmed_title = note.title.trim();
+    let resolved_title = if trimmed_title.is_empty() && !note.content.trim().is_empty() {
+        derive_title_from_body(&note.content, &id)
+    } else {
+        trimmed_title.to_string()
+    };
+
     let now = now_iso();
     let item = NoteItem {
         id,
-        title: note.title.trim().to_string(),
+        title: resolved_title,
         content: note.content,
         pinned: note.pinned,
         tags: sanitize_tags(note.tags),
@@ -397,18 +407,35 @@ pub fn notes_save(app: AppHandle, note: NoteSaveInput) -> Result<NoteItem, Strin
     };
 
     write_note_file(&dir, &item)?;
+    let _ = app.emit("notes:changed", ());
     Ok(item)
 }
 
-#[tauri::command]
-pub fn notes_delete(app: AppHandle, id: String) -> Result<(), String> {
-    let clean_id = sanitize_note_id(&id).ok_or_else(|| "Invalid note id".to_string())?;
-    let dir = notes_dir_path(&app);
+pub fn delete_note_internal(app: &AppHandle, id: &str) -> Result<String, String> {
+    let clean_id = sanitize_note_id(id).ok_or_else(|| "Invalid note id".to_string())?;
+    let dir = notes_dir_path(app);
     let path = dir.join(format!("{clean_id}.md"));
 
     if path.is_file() {
         fs::remove_file(&path).map_err(|e| format!("Failed to delete note: {e}"))?;
+        let _ = app.emit("notes:changed", ());
     }
+    Ok(clean_id)
+}
+
+#[tauri::command]
+pub fn notes_list(app: AppHandle) -> Result<Vec<NoteItem>, String> {
+    list_notes_internal(&app)
+}
+
+#[tauri::command]
+pub fn notes_save(app: AppHandle, note: NoteSaveInput) -> Result<NoteItem, String> {
+    save_note_internal(&app, note)
+}
+
+#[tauri::command]
+pub fn notes_delete(app: AppHandle, id: String) -> Result<(), String> {
+    let _ = delete_note_internal(&app, &id)?;
     Ok(())
 }
 

@@ -5,12 +5,13 @@ use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItemBuil
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
-use crate::{notes, settings};
+use crate::{notes, settings, workbench};
 
 const TRAY_ID: &str = "yoomi-island-tray";
+const MENU_OPEN_WORKBENCH: &str = "tray-open-workbench";
+const MENU_SETTINGS: &str = "tray-open-settings";
 const MENU_EXPAND: &str = "tray-expand";
 const MENU_COLLAPSE: &str = "tray-collapse";
-const MENU_SETTINGS: &str = "tray-open-settings";
 const MENU_OPEN_NOTES_DIR: &str = "tray-open-notes-dir";
 const MENU_AUTOSTART: &str = "tray-autostart";
 const MENU_QUIT: &str = "tray-quit";
@@ -42,7 +43,7 @@ pub fn sync_autostart_check(app: &AppHandle, checked: bool) {
     }
 }
 
-fn emit_tray_action(app: &AppHandle, action: &str, ensure_visible: bool) {
+fn emit_tray_action_to_main(app: &AppHandle, action: &str, ensure_visible: bool) {
     if ensure_visible {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
@@ -60,9 +61,10 @@ fn emit_tray_action(app: &AppHandle, action: &str, ensure_visible: bool) {
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let initial_autostart = settings::current_settings(app).autostart;
 
-    let expand_item = MenuItemBuilder::with_id(MENU_EXPAND, "展开工作台").build(app)?;
+    let open_workbench_item = MenuItemBuilder::with_id(MENU_OPEN_WORKBENCH, "打开工作台").build(app)?;
+    let settings_item = MenuItemBuilder::with_id(MENU_SETTINGS, "打开设置").build(app)?;
+    let expand_item = MenuItemBuilder::with_id(MENU_EXPAND, "展开灵动岛").build(app)?;
     let collapse_item = MenuItemBuilder::with_id(MENU_COLLAPSE, "收起为小精灵").build(app)?;
-    let settings_item = MenuItemBuilder::with_id(MENU_SETTINGS, "设置").build(app)?;
     let open_notes_item = MenuItemBuilder::with_id(MENU_OPEN_NOTES_DIR, "打开便签目录").build(app)?;
     let autostart_item = CheckMenuItemBuilder::with_id(MENU_AUTOSTART, "开机自启动")
         .checked(initial_autostart)
@@ -76,9 +78,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     let menu = MenuBuilder::new(app)
+        .item(&open_workbench_item)
+        .item(&settings_item)
+        .separator()
         .item(&expand_item)
         .item(&collapse_item)
-        .item(&settings_item)
         .item(&open_notes_item)
         .separator()
         .item(&autostart_item)
@@ -94,9 +98,28 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            MENU_EXPAND => emit_tray_action(app, "expand", true),
-            MENU_COLLAPSE => emit_tray_action(app, "collapse", false),
-            MENU_SETTINGS => emit_tray_action(app, "open-settings", true),
+            MENU_OPEN_WORKBENCH => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = workbench::open_workbench_window(
+                        &app_handle,
+                        Some("notes".to_string()),
+                        None,
+                    );
+                });
+            }
+            MENU_SETTINGS => {
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = workbench::open_workbench_window(
+                        &app_handle,
+                        Some("settings".to_string()),
+                        None,
+                    );
+                });
+            }
+            MENU_EXPAND => emit_tray_action_to_main(app, "expand", true),
+            MENU_COLLAPSE => emit_tray_action_to_main(app, "collapse", false),
             MENU_OPEN_NOTES_DIR => {
                 let _ = notes::open_notes_dir(app);
             }
@@ -120,7 +143,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                emit_tray_action(tray.app_handle(), "expand", true);
+                emit_tray_action_to_main(tray.app_handle(), "expand", true);
             }
         });
 
