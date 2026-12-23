@@ -51,12 +51,12 @@ use windows::Win32::Foundation::RECT;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const WIN_LOGICAL_W: f32 = 460.0;
-const WIN_LOGICAL_H: f32 = 256.0;
+const WIN_LOGICAL_W: f32 = 588.0;
+const WIN_LOGICAL_H: f32 = 336.0;
 const CAPSULE_IDLE_W: f32 = 168.0;
 const CAPSULE_IDLE_H: f32 = 40.0;
-const PANEL_W: f32 = 420.0;
-const PANEL_H: f32 = 216.0;
+const PANEL_W: f32 = 548.0;
+const PANEL_H: f32 = 296.0;
 const CAPSULE_TOP_GAP: f32 = 14.0;
 
 // Timer IDs
@@ -82,6 +82,7 @@ const IDM_EXIT: usize = 1008;
 const IDM_OPEN_NOTES: usize = 1009;
 const IDM_TOGGLE_AUTOSTART: usize = 1010;
 const IDM_TOGGLE_FULLSCREEN_HIDE: usize = 1011;
+const IDM_OPEN_WORKBENCH: usize = 1012;
 
 struct AppState {
     hwnd: HWND,
@@ -101,7 +102,7 @@ struct AppState {
     panel_notes: Vec<notes::NoteItem>,
     panel_rows: Vec<PanelNoteRow>,
     hovered_row: Option<usize>,
-    copied_toast: bool,
+    copied_row: Option<usize>,
     hover: f32,
     target_hover: f32,
     hovered: bool,
@@ -339,14 +340,37 @@ fn refresh_panel_notes(state: &mut AppState) {
     let rows = items
         .iter()
         .take(4)
-        .map(|n| PanelNoteRow {
+        .enumerate()
+        .map(|(idx, n)| PanelNoteRow {
             title: n.title.clone(),
             preview: make_note_preview(&n.content),
+            tag: n.tags.first().cloned(),
             pinned: n.pinned,
+            is_copied: state.copied_row == Some(idx),
         })
         .collect();
     state.panel_notes = items;
     state.panel_rows = rows;
+}
+
+fn launch_standalone_workbench() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let candidates = [
+        exe_dir.as_ref().map(|d| d.join("yoomi-island.exe")),
+        Some(std::path::PathBuf::from(
+            r"d:\yoomi-island\src-tauri\target\release\yoomi-island.exe",
+        )),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if cand.is_file() {
+            let _ = std::process::Command::new(&cand)
+                .arg("--workbench-only")
+                .spawn();
+            return;
+        }
+    }
 }
 
 fn set_panel_expanded(state: &mut AppState, expand: bool) {
@@ -362,10 +386,10 @@ fn set_panel_expanded(state: &mut AppState, expand: bool) {
         state.target_hover = 0.0;
     } else {
         state.hovered_row = None;
+        state.copied_row = None;
         state.target_w = CAPSULE_IDLE_W;
         state.target_h = CAPSULE_IDLE_H;
         state.target_panel_opacity = 0.0;
-        state.copied_toast = false;
     }
     start_anim_timer(state);
 }
@@ -376,6 +400,8 @@ fn render_now(state: &mut AppState) {
         && !state.hovered
         && !state.expanded
         && state.notify_msg.is_none();
+    let total_notes = state.panel_notes.len();
+    let pinned_count = state.panel_notes.iter().filter(|n| n.pinned).count();
     let frame = RenderFrameState {
         capsule_w: state.capsule_w,
         capsule_h: state.capsule_h,
@@ -394,8 +420,9 @@ fn render_now(state: &mut AppState) {
         fullscreen_strip: show_strip,
         panel_opacity: state.panel_opacity,
         panel_notes: &state.panel_rows,
+        total_notes,
+        pinned_count,
         hovered_row: state.hovered_row,
-        copied_toast: state.copied_toast,
     };
     let _ = state
         .renderer
@@ -573,6 +600,7 @@ fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, flag_if(auto_on), IDM_TOGGLE_AUTOSTART, w!("开机自动启动"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_TEST_NOTIFY, w!("发送测试通知"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_WORKBENCH, w!("打开独立工作台"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_NOTES, w!("打开便签目录"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_CONFIG, w!("打开配置文件"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_MCP, w!("复制 Antigravity MCP 配置"));
@@ -638,6 +666,9 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                     }
                 });
             }
+        }
+        IDM_OPEN_WORKBENCH => {
+            launch_standalone_workbench();
         }
         IDM_OPEN_NOTES => {
             let dir = STATE.with(|cell| {
@@ -827,7 +858,10 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(hwnd, TIMER_COPIED_CLEAR);
                     STATE.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
-                            state.copied_toast = false;
+                            state.copied_row = None;
+                            for r in &mut state.panel_rows {
+                                r.is_copied = false;
+                            }
                             render_now(state);
                         }
                     });
@@ -900,16 +934,16 @@ unsafe extern "system" fn wnd_proc(
                     }
 
                     // Close "×" button
-                    if lx >= right - 32.0 && lx <= right - 4.0 && ly >= top && ly <= top + 34.0 {
+                    if lx >= right - 36.0 && lx <= right - 6.0 && ly >= top && ly <= top + 44.0 {
                         set_panel_expanded(state, false);
                         return;
                     }
 
-                    // "打开目录" button
-                    if lx >= right - 104.0
-                        && lx <= right - 38.0
-                        && ly >= top + 5.0
-                        && ly <= top + 29.0
+                    // Top-right "打开目录" button
+                    if lx >= right - 110.0
+                        && lx <= right - 44.0
+                        && ly >= top + 8.0
+                        && ly <= top + 36.0
                     {
                         let dir = state.settings.notes_dir.clone();
                         let _ = notes::ensure_notes_dir(std::path::Path::new(&dir));
@@ -927,19 +961,53 @@ unsafe extern "system" fn wnd_proc(
                         return;
                     }
 
-                    // Note rows (click anywhere on row or "复制" pill copies content!)
-                    let row_start_y = top + 34.0 + 6.0;
-                    let row_h = 40.0_f32;
-                    let row_gap = 4.0_f32;
-                    if lx >= left + 12.0 && lx <= right - 12.0 && ly >= row_start_y {
-                        let rel = ly - row_start_y;
-                        let stride = row_h + row_gap;
+                    // Meta bar "进入工作台 →" link
+                    let meta_y = top + 44.0 + 6.0;
+                    if lx >= right - 130.0
+                        && lx <= right - 12.0
+                        && ly >= meta_y
+                        && ly <= meta_y + 24.0
+                    {
+                        set_panel_expanded(state, false);
+                        launch_standalone_workbench();
+                        return;
+                    }
+
+                    // Note cards (46px height, 6px gap)
+                    let list_top = meta_y + 28.0;
+                    let card_h = 46.0_f32;
+                    let card_gap = 6.0_f32;
+                    if lx >= left + 16.0 && lx <= right - 16.0 && ly >= list_top {
+                        let rel = ly - list_top;
+                        let stride = card_h + card_gap;
                         let idx = (rel / stride).floor() as usize;
-                        let in_row = (rel - idx as f32 * stride) <= row_h;
+                        let in_row = (rel - idx as f32 * stride) <= card_h;
                         if in_row && idx < state.panel_notes.len().min(4) {
+                            // Pin toggle button ("置")
+                            if lx >= right - 48.0 && lx <= right - 22.0 {
+                                let note = state.panel_notes[idx].clone();
+                                let dir = std::path::PathBuf::from(&state.settings.notes_dir);
+                                let _ = notes::save_note(
+                                    &dir,
+                                    notes::NoteSaveInput {
+                                        id: Some(note.id),
+                                        title: note.title,
+                                        content: note.content,
+                                        pinned: !note.pinned,
+                                        tags: note.tags,
+                                    },
+                                );
+                                refresh_panel_notes(state);
+                                render_now(state);
+                                return;
+                            }
+                            // Copy pill or card click -> copy content!
                             let content = state.panel_notes[idx].content.clone();
                             copy_text_to_clipboard(hwnd, &content);
-                            state.copied_toast = true;
+                            state.copied_row = Some(idx);
+                            for (i, r) in state.panel_rows.iter_mut().enumerate() {
+                                r.is_copied = i == idx;
+                            }
                             unsafe {
                                 let _ = KillTimer(hwnd, TIMER_COPIED_CLEAR);
                                 SetTimer(hwnd, TIMER_COPIED_CLEAR, 1600, None);
@@ -969,13 +1037,12 @@ unsafe extern "system" fn wnd_proc(
                         && ly <= CAPSULE_TOP_GAP + state.capsule_h;
 
                     if state.expanded {
-                        let row_start_y = CAPSULE_TOP_GAP + 34.0 + 6.0;
-                        let stride = 44.0_f32;
-                        let new_hov = if lx >= left + 12.0 && lx <= right - 12.0 && ly >= row_start_y
-                        {
-                            let rel = ly - row_start_y;
+                        let list_top = CAPSULE_TOP_GAP + 44.0 + 6.0 + 28.0;
+                        let stride = 52.0_f32;
+                        let new_hov = if lx >= left + 16.0 && lx <= right - 16.0 && ly >= list_top {
+                            let rel = ly - list_top;
                             let idx = (rel / stride).floor() as usize;
-                            let in_row = (rel - idx as f32 * stride) <= 40.0;
+                            let in_row = (rel - idx as f32 * stride) <= 46.0;
                             if in_row && idx < state.panel_rows.len().min(4) {
                                 Some(idx)
                             } else {
@@ -1144,7 +1211,7 @@ fn main() {
             panel_notes: Vec::new(),
             panel_rows: Vec::new(),
             hovered_row: None,
-            copied_toast: false,
+            copied_row: None,
             hover: 0.0,
             target_hover: 0.0,
             hovered: false,

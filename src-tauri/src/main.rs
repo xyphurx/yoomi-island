@@ -18,6 +18,8 @@ struct CloseActionPayload {
 }
 
 fn main() {
+    let workbench_only = std::env::args().any(|a| a == "--workbench-only");
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -28,7 +30,7 @@ fn main() {
         .manage(tray::TrayState::new())
         .manage(workbench::WorkbenchRouteState::new())
         .manage(ai_bridge::AiBridgeState::new())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle();
 
             // Load persisted settings (synced with OS autostart status) and register state
@@ -37,6 +39,16 @@ fn main() {
 
             // Ensure default local Markdown notes directory & welcome seed note exist
             notes::init_notes_dir(handle);
+
+            if workbench_only {
+                // On-demand standalone Workbench mode launched from native Win32 island:
+                // hide main island window & skip tray/bridge so closing workbench exits completely!
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                let _ = workbench::open_workbench_window(handle, Some("notes".to_string()), None);
+                return Ok(());
+            }
 
             // Position the frameless transparent 600x340 island horizontally centered on primary rcWork (y = rcWork.top)
             if let Some(window) = app.get_webview_window("main") {
@@ -54,7 +66,7 @@ fn main() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(move |window, event| {
             // Keep resident "main" island alive in tray, while letting on-demand "workbench" destroy itself & release RAM on close!
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
@@ -65,6 +77,8 @@ fn main() {
                             action: "collapse".to_string(),
                         },
                     );
+                } else if workbench_only && window.label() == "workbench" {
+                    window.app_handle().exit(0);
                 }
             }
         })
