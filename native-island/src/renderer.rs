@@ -118,6 +118,7 @@ pub struct RenderFrameState<'a> {
     pub palette: Palette,
     pub message: Option<&'a str>,
     pub text_opacity: f32,
+    pub fullscreen_strip: bool,
 }
 
 pub struct IslandRenderer {
@@ -215,6 +216,82 @@ impl IslandRenderer {
             }));
 
             let cx = logical_w * 0.5;
+            if state.fullscreen_strip {
+                // Sleek 116x6 luminous peek strip docked at the very top edge during fullscreen apps
+                let sw = 116.0_f32;
+                let sh = 6.0_f32;
+                let sl = cx - sw * 0.5;
+                let st = 2.0_f32;
+                let sr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: sl,
+                        top: st,
+                        right: sl + sw,
+                        bottom: st + sh,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                let strip_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: Rgba::new(0.38, 0.72, 1.0, 0.72).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: Rgba::new(
+                            state.palette.eye.r,
+                            state.palette.eye.g,
+                            state.palette.eye.b,
+                            0.88,
+                        )
+                        .to_d2d(),
+                    },
+                ];
+                let coll = self.target.CreateGradientStopCollection(
+                    &strip_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let brush = self.target.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x: sl, y: st },
+                        endPoint: D2D_POINT_2F {
+                            x: sl + sw,
+                            y: st,
+                        },
+                    },
+                    None,
+                    &coll,
+                )?;
+                self.target.FillRoundedRectangle(&sr, &brush);
+                self.target.EndDraw(None, None)?;
+
+                let dst_pt = POINT { x: win_x, y: win_y };
+                let size = SIZE {
+                    cx: self.phys_w,
+                    cy: self.phys_h,
+                };
+                let src_pt = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(
+                    hwnd,
+                    None,
+                    Some(&dst_pt),
+                    Some(&size),
+                    self.mem_dc,
+                    Some(&src_pt),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )?;
+                return Ok(());
+            }
             let left = cx - state.capsule_w * 0.5;
             let top = state.capsule_top;
             let right = left + state.capsule_w;

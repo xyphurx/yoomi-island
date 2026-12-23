@@ -1,10 +1,11 @@
-use crate::config;
+use crate::{config, notes};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,6 +34,7 @@ pub struct BridgeContext {
     pub hwnd_raw: isize,
     pub enabled: Arc<AtomicBool>,
     pub theme_mode: Arc<Mutex<String>>,
+    pub notes_dir: Arc<Mutex<String>>,
     pub pending_notify: Arc<Mutex<Option<PendingNotify>>>,
     pub pending_theme: Arc<Mutex<Option<String>>>,
 }
@@ -72,8 +74,54 @@ struct IslandRequest {
 struct ParsedRequest {
     method: String,
     path: String,
+    query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_map(query_raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query_raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k).trim().to_string();
+        if !key.is_empty() {
+            map.insert(key, percent_decode(v));
+        }
+    }
+    map
 }
 
 pub fn start_ai_bridge(ctx: BridgeContext) {
@@ -148,7 +196,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, &'st
     let mut parts = req_line.split_whitespace();
     let method = parts.next().ok_or((400, "Missing Method"))?.to_ascii_uppercase();
     let target = parts.next().ok_or((400, "Missing Target"))?;
-    let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target).to_string();
+    let (raw_path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, parse_query_map(q)),
+        None => (target, HashMap::new()),
+    };
+    let path = raw_path.to_string();
 
     let mut headers = HashMap::new();
     for line in lines {
@@ -178,6 +230,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, (u16, &'st
     Ok(ParsedRequest {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -260,7 +313,14 @@ fn handle_client(mut stream: TcpStream, ctx: &BridgeContext, expected_token: &st
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "chameleon".to_string());
-            let notes_dir = config::default_notes_dir();
+            let notes_dir = ctx
+                .notes_dir
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| config::default_notes_dir());
+            let note_items = notes::list_notes(&PathBuf::from(&notes_dir)).unwrap_or_default();
+            let notes_count = note_items.len();
+            let pinned_count = note_items.iter().filter(|n| n.pinned).count();
             write_json(
                 &mut stream,
                 200,
@@ -272,13 +332,111 @@ fn handle_client(mut stream: TcpStream, ctx: &BridgeContext, expected_token: &st
                     "aiBridgeEnabled": enabled,
                     "themeMode": theme,
                     "notesDir": notes_dir,
-                    "notesCount": 0,
-                    "pinnedCount": 0,
+                    "notesCount": notes_count,
+                    "pinnedCount": pinned_count,
                     "isFullscreen": false,
                     "workbenchOpen": false,
-                    "widgets": []
+                    "widgets": [
+                        {
+                            "id": "notes",
+                            "name": "随手记",
+                            "capabilities": ["list", "search", "save", "delete", "pin"]
+                        }
+                    ]
                 }),
             );
+        }
+        ("GET", "/api/v1/notes") => {
+            let notes_dir = ctx
+                .notes_dir
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| config::default_notes_dir());
+            match notes::list_notes(&PathBuf::from(&notes_dir)) {
+                Ok(mut items) => {
+                    let pinned_only = req
+                        .query
+                        .get("pinned")
+                        .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                        .unwrap_or(false);
+                    if pinned_only {
+                        items.retain(|n| n.pinned);
+                    }
+                    if let Some(q) = req.query.get("q").map(|s| s.trim()).filter(|s| !s.is_empty())
+                    {
+                        let ql = q.to_lowercase();
+                        items.retain(|n| {
+                            n.title.to_lowercase().contains(&ql)
+                                || n.content.to_lowercase().contains(&ql)
+                                || n.tags.iter().any(|t| t.to_lowercase().contains(&ql))
+                        });
+                    }
+                    let total = items.len();
+                    write_json(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &json!({ "notes": items, "total": total }),
+                    );
+                }
+                Err(err) => write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({ "error": err }),
+                ),
+            }
+        }
+        ("POST", "/api/v1/notes") => {
+            let parsed: notes::NoteSaveInput = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "error": format!("Invalid JSON: {e}") }),
+                    );
+                    return;
+                }
+            };
+            if parsed.title.trim().is_empty() && parsed.content.trim().is_empty() {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "error": "Note title or content must not be empty" }),
+                );
+                return;
+            }
+            let notes_dir = ctx
+                .notes_dir
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| config::default_notes_dir());
+            match notes::save_note(&PathBuf::from(&notes_dir), parsed) {
+                Ok(saved) => write_json(&mut stream, 200, "OK", &json!({ "note": saved })),
+                Err(err) => write_json(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &json!({ "error": err }),
+                ),
+            }
+        }
+        ("DELETE", path) if path.starts_with("/api/v1/notes/") => {
+            let raw_id = percent_decode(&path["/api/v1/notes/".len()..]);
+            let notes_dir = ctx
+                .notes_dir
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| config::default_notes_dir());
+            match notes::delete_note(&PathBuf::from(&notes_dir), &raw_id) {
+                Ok(clean_id) => {
+                    write_json(&mut stream, 200, "OK", &json!({ "ok": true, "id": clean_id }))
+                }
+                Err(err) => write_json(&mut stream, 400, "Bad Request", &json!({ "error": err })),
+            }
         }
         ("GET", "/api/v1/schema") => {
             write_json(

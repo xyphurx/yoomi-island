@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai_bridge;
+mod autostart;
 mod chameleon;
 mod config;
+mod notes;
 mod renderer;
 
 use ai_bridge::{BridgeContext, PendingNotify, WM_APP_AI_NOTIFY, WM_APP_THEME};
@@ -37,13 +39,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HICON, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
-    WM_COMMAND, WM_DESTROY, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, KillTimer, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows::Win32::Foundation::RECT;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -72,6 +76,9 @@ const IDM_TEST_NOTIFY: usize = 1005;
 const IDM_OPEN_CONFIG: usize = 1006;
 const IDM_COPY_MCP: usize = 1007;
 const IDM_EXIT: usize = 1008;
+const IDM_OPEN_NOTES: usize = 1009;
+const IDM_TOGGLE_AUTOSTART: usize = 1010;
+const IDM_TOGGLE_FULLSCREEN_HIDE: usize = 1011;
 
 struct AppState {
     hwnd: HWND,
@@ -109,9 +116,11 @@ struct AppState {
     palette: Palette,
     ema_rgb: Option<[f32; 3]>,
     last_rendered_rgb: Option<[u8; 3]>,
+    is_fullscreen: bool,
     // Shared bridge flags
     bridge_enabled: Arc<AtomicBool>,
     bridge_theme: Arc<Mutex<String>>,
+    bridge_notes_dir: Arc<Mutex<String>>,
     pending_notify: Arc<Mutex<Option<PendingNotify>>>,
     pending_theme: Arc<Mutex<Option<String>>>,
 }
@@ -132,7 +141,7 @@ fn next_blink_delay_ms() -> u32 {
     3000 + (nanos % 3001)
 }
 
-fn compute_top_center(phys_w: i32) -> (i32, i32) {
+fn compute_top_center(phys_w: i32, is_fullscreen: bool) -> (i32, i32) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
@@ -141,11 +150,75 @@ fn compute_top_center(phys_w: i32) -> (i32, i32) {
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - phys_w) / 2;
-            let y = mi.rcWork.top;
+            let y = if is_fullscreen {
+                mi.rcMonitor.top
+            } else {
+                mi.rcWork.top
+            };
             return (x, y);
         }
     }
     (400, 0)
+}
+
+fn detect_fullscreen_foreground() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid == std::process::id() {
+            return false;
+        }
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let covers_mon = win_rc.left <= mi.rcMonitor.left + 2
+            && win_rc.top <= mi.rcMonitor.top + 2
+            && win_rc.right >= mi.rcMonitor.right - 2
+            && win_rc.bottom >= mi.rcMonitor.bottom - 2;
+        // Ignore the desktop wallpaper window itself
+        let is_desktop_size = covers_mon
+            && (win_rc.right - win_rc.left) > 200
+            && (win_rc.bottom - win_rc.top) > 200;
+        let _ = is_desktop_size;
+        covers_mon && (win_rc.right - win_rc.left) > 640 && (win_rc.bottom - win_rc.top) > 480
+    }
+}
+
+fn load_app_icon() -> HICON {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ico_path = dir.join("icon.ico");
+            if ico_path.is_file() {
+                let wide = to_wide_null(&ico_path.to_string_lossy());
+                if let Ok(h) = unsafe {
+                    LoadImageW(
+                        None,
+                        PCWSTR(wide.as_ptr()),
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                    )
+                } {
+                    return HICON(h.0);
+                }
+            }
+        }
+    }
+    unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON::default()) }
 }
 
 fn estimate_toast_width(msg: &str) -> f32 {
@@ -220,6 +293,10 @@ fn sync_chameleon_timer(hwnd: HWND, theme_mode: &str) {
 }
 
 fn render_now(state: &mut AppState) {
+    let show_strip = state.settings.fullscreen_hide
+        && state.is_fullscreen
+        && !state.hovered
+        && state.notify_msg.is_none();
     let frame = RenderFrameState {
         capsule_w: state.capsule_w,
         capsule_h: CAPSULE_IDLE_H,
@@ -235,6 +312,7 @@ fn render_now(state: &mut AppState) {
         palette: state.palette,
         message: state.notify_msg.as_deref(),
         text_opacity: state.text_opacity,
+        fullscreen_strip: show_strip,
     };
     let _ = state
         .renderer
@@ -336,7 +414,7 @@ fn add_tray_icon(hwnd: HWND) {
         uID: TRAY_UID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON::default()) },
+        hIcon: load_app_icon(),
         ..Default::default()
     };
     let tip = to_wide_null("Yoomi Island (Native Win32)");
@@ -360,12 +438,19 @@ fn remove_tray_icon(hwnd: HWND) {
 }
 
 fn show_tray_menu(hwnd: HWND) {
-    let (theme_mode, ai_enabled) = STATE.with(|cell| {
+    let (theme_mode, ai_enabled, fs_hide) = STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|s| (s.settings.theme_mode.clone(), s.settings.ai_bridge_enabled))
-            .unwrap_or_else(|| ("chameleon".to_string(), true))
+            .map(|s| {
+                (
+                    s.settings.theme_mode.clone(),
+                    s.settings.ai_bridge_enabled,
+                    s.settings.fullscreen_hide,
+                )
+            })
+            .unwrap_or_else(|| ("chameleon".to_string(), true, true))
     });
+    let auto_on = autostart::is_autostart_enabled();
 
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -396,8 +481,16 @@ fn show_tray_menu(hwnd: HWND) {
             IDM_TOGGLE_AI_BRIDGE,
             w!("启用本地 AI Bridge"),
         );
+        let _ = AppendMenuW(
+            menu,
+            flag_if(fs_hide),
+            IDM_TOGGLE_FULLSCREEN_HIDE,
+            w!("全屏自动收起为柔光条"),
+        );
+        let _ = AppendMenuW(menu, flag_if(auto_on), IDM_TOGGLE_AUTOSTART, w!("开机自动启动"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_TEST_NOTIFY, w!("发送测试通知"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_NOTES, w!("打开便签目录"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_CONFIG, w!("打开配置文件"));
         let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_MCP, w!("复制 Antigravity MCP 配置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -442,6 +535,46 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                     let _ = config::save_settings(&state.settings);
                 }
             });
+        }
+        IDM_TOGGLE_FULLSCREEN_HIDE => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.settings.fullscreen_hide = !state.settings.fullscreen_hide;
+                    let _ = config::save_settings(&state.settings);
+                    render_now(state);
+                }
+            });
+        }
+        IDM_TOGGLE_AUTOSTART => {
+            let next = !autostart::is_autostart_enabled();
+            if autostart::set_autostart(next).is_ok() {
+                STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.settings.autostart = next;
+                        let _ = config::save_settings(&state.settings);
+                    }
+                });
+            }
+        }
+        IDM_OPEN_NOTES => {
+            let dir = STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|s| s.settings.notes_dir.clone())
+                    .unwrap_or_else(config::default_notes_dir)
+            });
+            let _ = notes::ensure_notes_dir(std::path::Path::new(&dir));
+            let wide_dir = to_wide_null(&dir);
+            unsafe {
+                let _ = ShellExecuteW(
+                    hwnd,
+                    w!("open"),
+                    PCWSTR(wide_dir.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNOACTIVATE,
+                );
+            }
         }
         IDM_TEST_NOTIFY => {
             STATE.with(|cell| {
@@ -523,9 +656,25 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_CHAMELEON => {
                     STATE.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
+                            let mut need_redraw = false;
+                            if state.settings.fullscreen_hide {
+                                let fs = detect_fullscreen_foreground();
+                                if fs != state.is_fullscreen {
+                                    state.is_fullscreen = fs;
+                                    let scale = state.dpi / 96.0;
+                                    let phys_w = (WIN_LOGICAL_W * scale).round() as i32;
+                                    let (nx, ny) = compute_top_center(phys_w, fs);
+                                    state.win_x = nx;
+                                    state.win_y = ny;
+                                    need_redraw = true;
+                                }
+                            }
                             if state.settings.theme_mode == "chameleon"
                                 && sample_and_apply_chameleon(state)
                             {
+                                need_redraw = true;
+                            }
+                            if need_redraw {
                                 render_now(state);
                             }
                         }
@@ -761,10 +910,12 @@ fn main() {
     let scale = dpi / 96.0;
     let phys_w = (WIN_LOGICAL_W * scale).round() as i32;
     let phys_h = (WIN_LOGICAL_H * scale).round() as i32;
-    let (win_x, win_y) = compute_top_center(phys_w);
+    let (win_x, win_y) = compute_top_center(phys_w, false);
 
     let settings = config::load_settings();
     let initial_mode = settings.theme_mode.clone();
+    let initial_notes_dir = settings.notes_dir.clone();
+    let _ = notes::ensure_notes_dir(std::path::Path::new(&initial_notes_dir));
     let initial_palette = match initial_mode.as_str() {
         "light" => Palette::light(),
         _ => Palette::dark(),
@@ -772,6 +923,7 @@ fn main() {
 
     let bridge_enabled = Arc::new(AtomicBool::new(settings.ai_bridge_enabled));
     let bridge_theme = Arc::new(Mutex::new(initial_mode.clone()));
+    let bridge_notes_dir = Arc::new(Mutex::new(initial_notes_dir));
     let pending_notify = Arc::new(Mutex::new(None));
     let pending_theme = Arc::new(Mutex::new(None));
 
@@ -811,8 +963,10 @@ fn main() {
             palette: initial_palette,
             ema_rgb: None,
             last_rendered_rgb: None,
+            is_fullscreen: false,
             bridge_enabled: Arc::clone(&bridge_enabled),
             bridge_theme: Arc::clone(&bridge_theme),
+            bridge_notes_dir: Arc::clone(&bridge_notes_dir),
             pending_notify: Arc::clone(&pending_notify),
             pending_theme: Arc::clone(&pending_theme),
         };
@@ -828,6 +982,7 @@ fn main() {
         hwnd_raw: hwnd.0 as isize,
         enabled: bridge_enabled,
         theme_mode: bridge_theme,
+        notes_dir: bridge_notes_dir,
         pending_notify,
         pending_theme,
     });
