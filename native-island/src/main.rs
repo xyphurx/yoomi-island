@@ -40,12 +40,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, KillTimer, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowThreadProcessId, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::Foundation::RECT;
 
@@ -326,7 +327,10 @@ fn make_note_preview(content: &str) -> String {
             .trim_start_matches('-')
             .trim_start_matches("[ ]")
             .trim_start_matches("[x]")
-            .trim();
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
         if !t.is_empty() {
             return t.chars().take(42).collect();
         }
@@ -869,11 +873,11 @@ unsafe extern "system" fn wnd_proc(
                 TIMER_ANIM => {
                     STATE.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
-                            state.capsule_w += (state.target_w - state.capsule_w) * 0.24;
-                            state.capsule_h += (state.target_h - state.capsule_h) * 0.24;
+                            state.capsule_w += (state.target_w - state.capsule_w) * 0.34;
+                            state.capsule_h += (state.target_h - state.capsule_h) * 0.34;
                             state.panel_opacity +=
-                                (state.target_panel_opacity - state.panel_opacity) * 0.24;
-                            state.hover += (state.target_hover - state.hover) * 0.22;
+                                (state.target_panel_opacity - state.panel_opacity) * 0.36;
+                            state.hover += (state.target_hover - state.hover) * 0.28;
                             state.proximity += (state.target_proximity - state.proximity) * 0.20;
                             state.eye_dx += (state.target_eye_dx - state.eye_dx) * 0.24;
                             state.eye_dy += (state.target_eye_dy - state.eye_dy) * 0.24;
@@ -908,6 +912,12 @@ unsafe extern "system" fn wnd_proc(
                 _ => {}
             }
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(arrow);
+            }
+            LRESULT(1)
         }
         WM_LBUTTONUP => {
             let mx = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -1145,6 +1155,7 @@ fn main() {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         lpszClassName: class_name,
         ..Default::default()
     };
