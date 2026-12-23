@@ -103,6 +103,13 @@ pub enum PetMood {
     Thinking,
 }
 
+#[derive(Debug, Clone)]
+pub struct PanelNoteRow {
+    pub title: String,
+    pub preview: String,
+    pub pinned: bool,
+}
+
 pub struct RenderFrameState<'a> {
     pub capsule_w: f32,
     pub capsule_h: f32,
@@ -119,12 +126,18 @@ pub struct RenderFrameState<'a> {
     pub message: Option<&'a str>,
     pub text_opacity: f32,
     pub fullscreen_strip: bool,
+    pub panel_opacity: f32, // 0.0 = collapsed capsule, 1.0 = expanded compact notes panel
+    pub panel_notes: &'a [PanelNoteRow],
+    pub hovered_row: Option<usize>,
+    pub copied_toast: bool,
 }
 
 pub struct IslandRenderer {
     factory: ID2D1Factory,
     target: ID2D1DCRenderTarget,
     text_format: IDWriteTextFormat,
+    title_format: IDWriteTextFormat,
+    small_format: IDWriteTextFormat,
     mem_dc: HDC,
     dib: HBITMAP,
     old_obj: HGDIOBJ,
@@ -157,21 +170,26 @@ impl IslandRenderer {
         }
 
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let text_format = unsafe {
-            let fmt = dwrite.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                13.0,
-                w!("zh-CN"),
-            )?;
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            fmt
+        let make_fmt = |size: f32| -> Result<IDWriteTextFormat> {
+            unsafe {
+                let fmt = dwrite.CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_MEDIUM,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                )?;
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                Ok(fmt)
+            }
         };
+        let text_format = make_fmt(13.0)?;
+        let title_format = make_fmt(12.5)?;
+        let small_format = make_fmt(11.0)?;
 
         let (mem_dc, dib, old_obj) = create_dib_surface(phys_w, phys_h)?;
 
@@ -179,6 +197,8 @@ impl IslandRenderer {
             factory,
             target,
             text_format,
+            title_format,
+            small_format,
             mem_dc,
             dib,
             old_obj,
@@ -296,7 +316,7 @@ impl IslandRenderer {
             let top = state.capsule_top;
             let right = left + state.capsule_w;
             let bottom = top + state.capsule_h;
-            let radius = state.capsule_h * 0.5;
+            let radius = (state.capsule_h * 0.5).min(20.0);
 
             // 1. Multi-layer ultra-soft feathered drop shadow (mimics CSS box-shadow)
             let glow_t = state.proximity.max(state.hover).clamp(0.0, 1.0);
@@ -487,7 +507,268 @@ impl IslandRenderer {
                     .DrawRoundedRectangle(&capsule_rr, &edge_glow_brush, 1.65, None);
             }
 
-            // 5. YoomiPet (exact mirror-symmetric proportions matching YoomiPet.tsx)
+            // 5. Compact expanded notes panel (Direct2D + DirectWrite, 0 WebView2)
+            if state.panel_opacity > 0.03 {
+                let pa = state.panel_opacity.clamp(0.0, 1.0);
+                let header_h = 34.0_f32;
+                let text_col = Rgba::new(
+                    state.palette.text.r,
+                    state.palette.text.g,
+                    state.palette.text.b,
+                    state.palette.text.a * pa,
+                );
+                let dim_col = Rgba::new(
+                    state.palette.text.r,
+                    state.palette.text.g,
+                    state.palette.text.b,
+                    0.58 * pa,
+                );
+                let accent_col = Rgba::new(
+                    state.palette.eye.r,
+                    state.palette.eye.g,
+                    state.palette.eye.b,
+                    0.95 * pa,
+                );
+                let text_brush = self
+                    .target
+                    .CreateSolidColorBrush(&text_col.to_d2d(), None)?;
+                let dim_brush = self.target.CreateSolidColorBrush(&dim_col.to_d2d(), None)?;
+                let accent_brush = self
+                    .target
+                    .CreateSolidColorBrush(&accent_col.to_d2d(), None)?;
+
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: left + 18.0,
+                            y: top + header_h * 0.5,
+                        },
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &accent_brush,
+                );
+                let header_label = if state.copied_toast {
+                    "已复制到剪贴板 ✓"
+                } else {
+                    "随手记"
+                };
+                let hw: Vec<u16> = header_label.encode_utf16().collect();
+                self.target.DrawText(
+                    &hw,
+                    &self.title_format,
+                    &D2D_RECT_F {
+                        left: left + 28.0,
+                        top: top + 2.0,
+                        right: right - 120.0,
+                        bottom: top + header_h,
+                    },
+                    if state.copied_toast {
+                        &accent_brush
+                    } else {
+                        &text_brush
+                    },
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    Default::default(),
+                );
+
+                // "打开目录" pill button
+                let dir_bg = self.target.CreateSolidColorBrush(
+                    &Rgba::new(
+                        state.palette.eye.r,
+                        state.palette.eye.g,
+                        state.palette.eye.b,
+                        0.12 * pa,
+                    )
+                    .to_d2d(),
+                    None,
+                )?;
+                let dir_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: right - 104.0,
+                        top: top + 7.0,
+                        right: right - 38.0,
+                        bottom: top + 27.0,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                self.target.FillRoundedRectangle(&dir_rr, &dir_bg);
+                let dw: Vec<u16> = "打开目录".encode_utf16().collect();
+                self.target.DrawText(
+                    &dw,
+                    &self.small_format,
+                    &D2D_RECT_F {
+                        left: dir_rr.rect.left + 11.0,
+                        top: dir_rr.rect.top,
+                        right: dir_rr.rect.right - 6.0,
+                        bottom: dir_rr.rect.bottom,
+                    },
+                    &accent_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    Default::default(),
+                );
+
+                // Close "×" button
+                let xw: Vec<u16> = "×".encode_utf16().collect();
+                self.target.DrawText(
+                    &xw,
+                    &self.text_format,
+                    &D2D_RECT_F {
+                        left: right - 28.0,
+                        top: top + 4.0,
+                        right: right - 8.0,
+                        bottom: top + header_h - 2.0,
+                    },
+                    &dim_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    Default::default(),
+                );
+
+                let div_brush = self.target.CreateSolidColorBrush(
+                    &Rgba::new(
+                        state.palette.border.r,
+                        state.palette.border.g,
+                        state.palette.border.b,
+                        0.28 * pa,
+                    )
+                    .to_d2d(),
+                    None,
+                )?;
+                self.target.DrawLine(
+                    D2D_POINT_2F {
+                        x: left + 12.0,
+                        y: top + header_h,
+                    },
+                    D2D_POINT_2F {
+                        x: right - 12.0,
+                        y: top + header_h,
+                    },
+                    &div_brush,
+                    0.8,
+                    None,
+                );
+
+                if state.panel_notes.is_empty() {
+                    let ew: Vec<u16> = "暂无便签，可通过 yoomi-cli notes add 添加"
+                        .encode_utf16()
+                        .collect();
+                    self.target.DrawText(
+                        &ew,
+                        &self.small_format,
+                        &D2D_RECT_F {
+                            left: left + 16.0,
+                            top: top + header_h + 16.0,
+                            right: right - 16.0,
+                            bottom: top + header_h + 44.0,
+                        },
+                        &dim_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        Default::default(),
+                    );
+                } else {
+                    let row_start_y = top + header_h + 6.0;
+                    let row_h = 40.0_f32;
+                    let row_gap = 4.0_f32;
+                    for (idx, row) in state.panel_notes.iter().take(4).enumerate() {
+                        let ry = row_start_y + idx as f32 * (row_h + row_gap);
+                        let is_hov = state.hovered_row == Some(idx);
+                        let card_bg = self.target.CreateSolidColorBrush(
+                            &Rgba::new(
+                                state.palette.eye.r,
+                                state.palette.eye.g,
+                                state.palette.eye.b,
+                                (if is_hov { 0.14 } else { 0.06 }) * pa,
+                            )
+                            .to_d2d(),
+                            None,
+                        )?;
+                        let card_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: left + 12.0,
+                                top: ry,
+                                right: right - 12.0,
+                                bottom: ry + row_h,
+                            },
+                            radiusX: 10.0,
+                            radiusY: 10.0,
+                        };
+                        self.target.FillRoundedRectangle(&card_rr, &card_bg);
+
+                        let title_prefix = if row.pinned { "📌 " } else { "" };
+                        let title_str = format!("{title_prefix}{}", row.title);
+                        let tw: Vec<u16> = title_str.encode_utf16().collect();
+                        self.target.DrawText(
+                            &tw,
+                            &self.title_format,
+                            &D2D_RECT_F {
+                                left: left + 22.0,
+                                top: ry + 2.0,
+                                right: right - 68.0,
+                                bottom: ry + 21.0,
+                            },
+                            &text_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            Default::default(),
+                        );
+
+                        let pw: Vec<u16> = row.preview.encode_utf16().collect();
+                        self.target.DrawText(
+                            &pw,
+                            &self.small_format,
+                            &D2D_RECT_F {
+                                left: left + 22.0,
+                                top: ry + 20.0,
+                                right: right - 68.0,
+                                bottom: ry + 37.0,
+                            },
+                            &dim_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            Default::default(),
+                        );
+
+                        let copy_bg = self.target.CreateSolidColorBrush(
+                            &Rgba::new(
+                                state.palette.eye.r,
+                                state.palette.eye.g,
+                                state.palette.eye.b,
+                                (if is_hov { 0.24 } else { 0.12 }) * pa,
+                            )
+                            .to_d2d(),
+                            None,
+                        )?;
+                        let copy_rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: right - 60.0,
+                                top: ry + 10.0,
+                                right: right - 20.0,
+                                bottom: ry + 30.0,
+                            },
+                            radiusX: 10.0,
+                            radiusY: 10.0,
+                        };
+                        self.target.FillRoundedRectangle(&copy_rr, &copy_bg);
+                        let cw: Vec<u16> = "复制".encode_utf16().collect();
+                        self.target.DrawText(
+                            &cw,
+                            &self.small_format,
+                            &D2D_RECT_F {
+                                left: copy_rr.rect.left + 9.0,
+                                top: copy_rr.rect.top,
+                                right: copy_rr.rect.right - 4.0,
+                                bottom: copy_rr.rect.bottom,
+                            },
+                            &accent_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            Default::default(),
+                        );
+                    }
+                }
+            }
+
+            // 5b. YoomiPet (hidden cleanly while expanded notes panel is shown)
+            let pet_fade = (1.0 - state.panel_opacity * 1.8).clamp(0.0, 1.0);
+            if pet_fade > 0.02 {
             let has_msg = state.message.is_some() && state.text_opacity > 0.02;
             let pet_cx = if has_msg {
                 cx + (left + 44.0 - cx) * state.text_opacity
@@ -729,6 +1010,7 @@ impl IslandRenderer {
                 }
             }
 
+            }
             self.target.EndDraw(None, None)?;
         }
 

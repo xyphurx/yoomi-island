@@ -9,7 +9,7 @@ mod renderer;
 
 use ai_bridge::{BridgeContext, PendingNotify, WM_APP_AI_NOTIFY, WM_APP_THEME};
 use config::AppSettings;
-use renderer::{IslandRenderer, Palette, PetMood, RenderFrameState};
+use renderer::{IslandRenderer, Palette, PanelNoteRow, PetMood, RenderFrameState};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
+    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::Foundation::RECT;
@@ -52,10 +52,12 @@ use windows::Win32::Foundation::RECT;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const WIN_LOGICAL_W: f32 = 460.0;
-const WIN_LOGICAL_H: f32 = 84.0;
+const WIN_LOGICAL_H: f32 = 256.0;
 const CAPSULE_IDLE_W: f32 = 168.0;
 const CAPSULE_IDLE_H: f32 = 40.0;
-const CAPSULE_TOP_GAP: f32 = 18.0;
+const PANEL_W: f32 = 420.0;
+const PANEL_H: f32 = 216.0;
+const CAPSULE_TOP_GAP: f32 = 14.0;
 
 // Timer IDs
 const TIMER_ANIM: usize = 1;
@@ -63,6 +65,7 @@ const TIMER_BLINK: usize = 2;
 const TIMER_CHAMELEON: usize = 3;
 const TIMER_NOTIFY_END: usize = 4;
 const TIMER_GAZE: usize = 5;
+const TIMER_COPIED_CLEAR: usize = 6;
 
 // Tray message & menu command IDs
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -90,6 +93,15 @@ struct AppState {
     // Animated state
     capsule_w: f32,
     target_w: f32,
+    capsule_h: f32,
+    target_h: f32,
+    expanded: bool,
+    panel_opacity: f32,
+    target_panel_opacity: f32,
+    panel_notes: Vec<notes::NoteItem>,
+    panel_rows: Vec<PanelNoteRow>,
+    hovered_row: Option<usize>,
+    copied_toast: bool,
     hover: f32,
     target_hover: f32,
     hovered: bool,
@@ -248,6 +260,8 @@ fn start_anim_timer(state: &mut AppState) {
 
 fn stop_anim_timer_if_settled(state: &mut AppState) {
     let w_settled = (state.capsule_w - state.target_w).abs() < 0.35;
+    let ch_settled = (state.capsule_h - state.target_h).abs() < 0.35;
+    let po_settled = (state.panel_opacity - state.target_panel_opacity).abs() < 0.02;
     let h_settled = (state.hover - state.target_hover).abs() < 0.01;
     let p_settled = (state.proximity - state.target_proximity).abs() < 0.01;
     let g_settled = (state.eye_dx - state.target_eye_dx).abs() < 0.008
@@ -256,8 +270,19 @@ fn stop_anim_timer_if_settled(state: &mut AppState) {
         && (state.cursor_ly - state.target_cursor_ly).abs() < 0.8;
     let t_settled = (state.text_opacity - state.target_text_opacity).abs() < 0.02;
     let blink_settled = state.blink_phase == 0 && state.blink < 0.01;
-    if w_settled && h_settled && p_settled && g_settled && t_settled && blink_settled && state.anim_running {
+    if w_settled
+        && ch_settled
+        && po_settled
+        && h_settled
+        && p_settled
+        && g_settled
+        && t_settled
+        && blink_settled
+        && state.anim_running
+    {
         state.capsule_w = state.target_w;
+        state.capsule_h = state.target_h;
+        state.panel_opacity = state.target_panel_opacity;
         state.hover = state.target_hover;
         state.proximity = state.target_proximity;
         state.eye_dx = state.target_eye_dx;
@@ -292,14 +317,68 @@ fn sync_chameleon_timer(hwnd: HWND, theme_mode: &str) {
     }
 }
 
+fn make_note_preview(content: &str) -> String {
+    for line in content.lines() {
+        let t = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('-')
+            .trim_start_matches("[ ]")
+            .trim_start_matches("[x]")
+            .trim();
+        if !t.is_empty() {
+            return t.chars().take(42).collect();
+        }
+    }
+    "（空内容）".to_string()
+}
+
+fn refresh_panel_notes(state: &mut AppState) {
+    let dir = std::path::Path::new(&state.settings.notes_dir);
+    let items = notes::list_notes(dir).unwrap_or_default();
+    let rows = items
+        .iter()
+        .take(4)
+        .map(|n| PanelNoteRow {
+            title: n.title.clone(),
+            preview: make_note_preview(&n.content),
+            pinned: n.pinned,
+        })
+        .collect();
+    state.panel_notes = items;
+    state.panel_rows = rows;
+}
+
+fn set_panel_expanded(state: &mut AppState, expand: bool) {
+    state.expanded = expand;
+    if expand {
+        state.notify_msg = None;
+        state.target_text_opacity = 0.0;
+        state.mood = PetMood::Idle;
+        refresh_panel_notes(state);
+        state.target_w = PANEL_W;
+        state.target_h = PANEL_H;
+        state.target_panel_opacity = 1.0;
+        state.target_hover = 0.0;
+    } else {
+        state.hovered_row = None;
+        state.target_w = CAPSULE_IDLE_W;
+        state.target_h = CAPSULE_IDLE_H;
+        state.target_panel_opacity = 0.0;
+        state.copied_toast = false;
+    }
+    start_anim_timer(state);
+}
+
 fn render_now(state: &mut AppState) {
     let show_strip = state.settings.fullscreen_hide
         && state.is_fullscreen
         && !state.hovered
+        && !state.expanded
         && state.notify_msg.is_none();
     let frame = RenderFrameState {
         capsule_w: state.capsule_w,
-        capsule_h: CAPSULE_IDLE_H,
+        capsule_h: state.capsule_h,
         capsule_top: CAPSULE_TOP_GAP,
         blink: state.blink,
         hover: state.hover,
@@ -313,6 +392,10 @@ fn render_now(state: &mut AppState) {
         message: state.notify_msg.as_deref(),
         text_opacity: state.text_opacity,
         fullscreen_strip: show_strip,
+        panel_opacity: state.panel_opacity,
+        panel_notes: &state.panel_rows,
+        hovered_row: state.hovered_row,
+        copied_toast: state.copied_toast,
     };
     let _ = state
         .renderer
@@ -740,10 +823,22 @@ unsafe extern "system" fn wnd_proc(
                         });
                     }
                 }
+                TIMER_COPIED_CLEAR => {
+                    let _ = KillTimer(hwnd, TIMER_COPIED_CLEAR);
+                    STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.copied_toast = false;
+                            render_now(state);
+                        }
+                    });
+                }
                 TIMER_ANIM => {
                     STATE.with(|cell| {
                         if let Some(state) = cell.borrow_mut().as_mut() {
                             state.capsule_w += (state.target_w - state.capsule_w) * 0.24;
+                            state.capsule_h += (state.target_h - state.capsule_h) * 0.24;
+                            state.panel_opacity +=
+                                (state.target_panel_opacity - state.panel_opacity) * 0.24;
                             state.hover += (state.target_hover - state.hover) * 0.22;
                             state.proximity += (state.target_proximity - state.proximity) * 0.20;
                             state.eye_dx += (state.target_eye_dx - state.eye_dx) * 0.24;
@@ -780,6 +875,82 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as f32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let scale = state.dpi / 96.0;
+                    let lx = mx / scale;
+                    let ly = my / scale;
+                    let cx = WIN_LOGICAL_W * 0.5;
+                    let left = cx - state.capsule_w * 0.5;
+                    let right = left + state.capsule_w;
+                    let top = CAPSULE_TOP_GAP;
+
+                    if !state.expanded {
+                        let inside = lx >= left
+                            && lx <= right
+                            && ly >= top
+                            && ly <= top + state.capsule_h;
+                        if inside {
+                            set_panel_expanded(state, true);
+                        }
+                        return;
+                    }
+
+                    // Close "×" button
+                    if lx >= right - 32.0 && lx <= right - 4.0 && ly >= top && ly <= top + 34.0 {
+                        set_panel_expanded(state, false);
+                        return;
+                    }
+
+                    // "打开目录" button
+                    if lx >= right - 104.0
+                        && lx <= right - 38.0
+                        && ly >= top + 5.0
+                        && ly <= top + 29.0
+                    {
+                        let dir = state.settings.notes_dir.clone();
+                        let _ = notes::ensure_notes_dir(std::path::Path::new(&dir));
+                        let wide_dir = to_wide_null(&dir);
+                        unsafe {
+                            let _ = ShellExecuteW(
+                                hwnd,
+                                w!("open"),
+                                PCWSTR(wide_dir.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                SW_SHOWNOACTIVATE,
+                            );
+                        }
+                        return;
+                    }
+
+                    // Note rows (click anywhere on row or "复制" pill copies content!)
+                    let row_start_y = top + 34.0 + 6.0;
+                    let row_h = 40.0_f32;
+                    let row_gap = 4.0_f32;
+                    if lx >= left + 12.0 && lx <= right - 12.0 && ly >= row_start_y {
+                        let rel = ly - row_start_y;
+                        let stride = row_h + row_gap;
+                        let idx = (rel / stride).floor() as usize;
+                        let in_row = (rel - idx as f32 * stride) <= row_h;
+                        if in_row && idx < state.panel_notes.len().min(4) {
+                            let content = state.panel_notes[idx].content.clone();
+                            copy_text_to_clipboard(hwnd, &content);
+                            state.copied_toast = true;
+                            unsafe {
+                                let _ = KillTimer(hwnd, TIMER_COPIED_CLEAR);
+                                SetTimer(hwnd, TIMER_COPIED_CLEAR, 1600, None);
+                            }
+                            render_now(state);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let mx = (lparam.0 & 0xFFFF) as i16 as f32;
             let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -789,11 +960,36 @@ unsafe extern "system" fn wnd_proc(
                     let lx = mx / scale;
                     let ly = my / scale;
                     let cx = WIN_LOGICAL_W * 0.5;
-                    let cy = CAPSULE_TOP_GAP + CAPSULE_IDLE_H * 0.5;
-                    let inside = lx >= cx - state.capsule_w * 0.5
-                        && lx <= cx + state.capsule_w * 0.5
+                    let left = cx - state.capsule_w * 0.5;
+                    let right = left + state.capsule_w;
+                    let cy = CAPSULE_TOP_GAP + state.capsule_h * 0.5;
+                    let inside = lx >= left
+                        && lx <= right
                         && ly >= CAPSULE_TOP_GAP
-                        && ly <= CAPSULE_TOP_GAP + CAPSULE_IDLE_H;
+                        && ly <= CAPSULE_TOP_GAP + state.capsule_h;
+
+                    if state.expanded {
+                        let row_start_y = CAPSULE_TOP_GAP + 34.0 + 6.0;
+                        let stride = 44.0_f32;
+                        let new_hov = if lx >= left + 12.0 && lx <= right - 12.0 && ly >= row_start_y
+                        {
+                            let rel = ly - row_start_y;
+                            let idx = (rel / stride).floor() as usize;
+                            let in_row = (rel - idx as f32 * stride) <= 40.0;
+                            if in_row && idx < state.panel_rows.len().min(4) {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if new_hov != state.hovered_row {
+                            state.hovered_row = new_hov;
+                            render_now(state);
+                        }
+                        return;
+                    }
 
                     if inside && !state.hovered {
                         state.hovered = true;
@@ -852,6 +1048,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = KillTimer(hwnd, TIMER_CHAMELEON);
             let _ = KillTimer(hwnd, TIMER_NOTIFY_END);
             let _ = KillTimer(hwnd, TIMER_GAZE);
+            let _ = KillTimer(hwnd, TIMER_COPIED_CLEAR);
             STATE.with(|cell| {
                 cell.borrow_mut().take();
             });
@@ -939,6 +1136,15 @@ fn main() {
             win_y,
             capsule_w: CAPSULE_IDLE_W,
             target_w: CAPSULE_IDLE_W,
+            capsule_h: CAPSULE_IDLE_H,
+            target_h: CAPSULE_IDLE_H,
+            expanded: false,
+            panel_opacity: 0.0,
+            target_panel_opacity: 0.0,
+            panel_notes: Vec::new(),
+            panel_rows: Vec::new(),
+            hovered_row: None,
+            copied_toast: false,
             hover: 0.0,
             target_hover: 0.0,
             hovered: false,
