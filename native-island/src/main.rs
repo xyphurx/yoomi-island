@@ -1,0 +1,854 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai_bridge;
+mod chameleon;
+mod config;
+mod renderer;
+
+use ai_bridge::{BridgeContext, PendingNotify, WM_APP_AI_NOTIFY, WM_APP_THEME};
+use config::AppSettings;
+use renderer::{IslandRenderer, Palette, PetMood, RenderFrameState};
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::ptr::copy_nonoverlapping;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, HICON, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    WM_COMMAND, WM_DESTROY, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const WIN_LOGICAL_W: f32 = 460.0;
+const WIN_LOGICAL_H: f32 = 84.0;
+const CAPSULE_IDLE_W: f32 = 168.0;
+const CAPSULE_IDLE_H: f32 = 40.0;
+const CAPSULE_TOP_GAP: f32 = 18.0;
+
+// Timer IDs
+const TIMER_ANIM: usize = 1;
+const TIMER_BLINK: usize = 2;
+const TIMER_CHAMELEON: usize = 3;
+const TIMER_NOTIFY_END: usize = 4;
+const TIMER_GAZE: usize = 5;
+
+// Tray message & menu command IDs
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const TRAY_UID: u32 = 1;
+
+const IDM_THEME_CHAMELEON: usize = 1001;
+const IDM_THEME_LIGHT: usize = 1002;
+const IDM_THEME_DARK: usize = 1003;
+const IDM_TOGGLE_AI_BRIDGE: usize = 1004;
+const IDM_TEST_NOTIFY: usize = 1005;
+const IDM_OPEN_CONFIG: usize = 1006;
+const IDM_COPY_MCP: usize = 1007;
+const IDM_EXIT: usize = 1008;
+
+struct AppState {
+    hwnd: HWND,
+    renderer: IslandRenderer,
+    settings: AppSettings,
+    dpi: f32,
+    win_x: i32,
+    win_y: i32,
+    // Animated state
+    capsule_w: f32,
+    target_w: f32,
+    hover: f32,
+    target_hover: f32,
+    hovered: bool,
+    proximity: f32,
+    target_proximity: f32,
+    cursor_lx: f32,
+    cursor_ly: f32,
+    target_cursor_lx: f32,
+    target_cursor_ly: f32,
+    blink: f32,
+    blink_phase: u8,
+    eye_dx: f32,
+    eye_dy: f32,
+    target_eye_dx: f32,
+    target_eye_dy: f32,
+    last_near: bool,
+    mood: PetMood,
+    anim_running: bool,
+    // Notification state
+    notify_msg: Option<String>,
+    text_opacity: f32,
+    target_text_opacity: f32,
+    // Chameleon backdrop state
+    palette: Palette,
+    ema_rgb: Option<[f32; 3]>,
+    last_rendered_rgb: Option<[u8; 3]>,
+    // Shared bridge flags
+    bridge_enabled: Arc<AtomicBool>,
+    bridge_theme: Arc<Mutex<String>>,
+    pending_notify: Arc<Mutex<Option<PendingNotify>>>,
+    pending_theme: Arc<Mutex<Option<String>>>,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn next_blink_delay_ms() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(1337);
+    3000 + (nanos % 3001)
+}
+
+fn compute_top_center(phys_w: i32) -> (i32, i32) {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - phys_w) / 2;
+            let y = mi.rcWork.top;
+            return (x, y);
+        }
+    }
+    (400, 0)
+}
+
+fn estimate_toast_width(msg: &str) -> f32 {
+    let mut text_px = 0.0f32;
+    for ch in msg.chars() {
+        text_px += if ch.is_ascii() { 7.6 } else { 13.6 };
+    }
+    (74.0 + text_px + 22.0).clamp(210.0, WIN_LOGICAL_W - 24.0)
+}
+
+fn parse_mood(mood: &str) -> PetMood {
+    match mood {
+        "love" => PetMood::Love,
+        "info" => PetMood::Thinking,
+        _ => PetMood::Happy,
+    }
+}
+
+fn start_anim_timer(state: &mut AppState) {
+    if !state.anim_running {
+        unsafe {
+            SetTimer(state.hwnd, TIMER_ANIM, 16, None);
+        }
+        state.anim_running = true;
+    }
+}
+
+fn stop_anim_timer_if_settled(state: &mut AppState) {
+    let w_settled = (state.capsule_w - state.target_w).abs() < 0.35;
+    let h_settled = (state.hover - state.target_hover).abs() < 0.01;
+    let p_settled = (state.proximity - state.target_proximity).abs() < 0.01;
+    let g_settled = (state.eye_dx - state.target_eye_dx).abs() < 0.008
+        && (state.eye_dy - state.target_eye_dy).abs() < 0.008
+        && (state.cursor_lx - state.target_cursor_lx).abs() < 0.8
+        && (state.cursor_ly - state.target_cursor_ly).abs() < 0.8;
+    let t_settled = (state.text_opacity - state.target_text_opacity).abs() < 0.02;
+    let blink_settled = state.blink_phase == 0 && state.blink < 0.01;
+    if w_settled && h_settled && p_settled && g_settled && t_settled && blink_settled && state.anim_running {
+        state.capsule_w = state.target_w;
+        state.hover = state.target_hover;
+        state.proximity = state.target_proximity;
+        state.eye_dx = state.target_eye_dx;
+        state.eye_dy = state.target_eye_dy;
+        state.cursor_lx = state.target_cursor_lx;
+        state.cursor_ly = state.target_cursor_ly;
+        state.text_opacity = state.target_text_opacity;
+        state.blink = 0.0;
+        if state.target_text_opacity == 0.0 {
+            state.notify_msg = None;
+        }
+        unsafe {
+            let _ = KillTimer(state.hwnd, TIMER_ANIM);
+        }
+        state.anim_running = false;
+    }
+}
+
+fn schedule_next_blink(hwnd: HWND) {
+    unsafe {
+        SetTimer(hwnd, TIMER_BLINK, next_blink_delay_ms(), None);
+    }
+}
+
+fn sync_chameleon_timer(hwnd: HWND, theme_mode: &str) {
+    unsafe {
+        if theme_mode == "chameleon" {
+            SetTimer(hwnd, TIMER_CHAMELEON, 1200, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_CHAMELEON);
+        }
+    }
+}
+
+fn render_now(state: &mut AppState) {
+    let frame = RenderFrameState {
+        capsule_w: state.capsule_w,
+        capsule_h: CAPSULE_IDLE_H,
+        capsule_top: CAPSULE_TOP_GAP,
+        blink: state.blink,
+        hover: state.hover,
+        proximity: state.proximity,
+        cursor_lx: state.cursor_lx,
+        cursor_ly: state.cursor_ly,
+        eye_dx: state.eye_dx,
+        eye_dy: state.eye_dy,
+        mood: state.mood,
+        palette: state.palette,
+        message: state.notify_msg.as_deref(),
+        text_opacity: state.text_opacity,
+    };
+    let _ = state
+        .renderer
+        .render_and_present(state.hwnd, state.win_x, state.win_y, &frame);
+}
+
+fn show_notification(state: &mut AppState, msg: String, mood_str: &str, duration_ms: u32) {
+    state.target_w = estimate_toast_width(&msg);
+    state.notify_msg = Some(msg);
+    state.mood = parse_mood(mood_str);
+    state.target_text_opacity = 1.0;
+    state.target_hover = 0.0;
+    unsafe {
+        let _ = KillTimer(state.hwnd, TIMER_NOTIFY_END);
+        SetTimer(state.hwnd, TIMER_NOTIFY_END, duration_ms, None);
+    }
+    start_anim_timer(state);
+}
+
+fn apply_theme_mode(state: &mut AppState, mode: &str, persist: bool) {
+    state.settings.theme_mode = mode.to_string();
+    if let Ok(mut t) = state.bridge_theme.lock() {
+        *t = mode.to_string();
+    }
+    match mode {
+        "light" => state.palette = Palette::light(),
+        "dark" => state.palette = Palette::dark(),
+        _ => {
+            state.last_rendered_rgb = None;
+            sample_and_apply_chameleon(state);
+        }
+    }
+    sync_chameleon_timer(state.hwnd, mode);
+    if persist {
+        let _ = config::save_settings(&state.settings);
+    }
+    render_now(state);
+}
+
+fn sample_and_apply_chameleon(state: &mut AppState) -> bool {
+    let scale = state.dpi / 96.0;
+    let capsule_left = (WIN_LOGICAL_W - state.capsule_w) * 0.5;
+    let Some(sample) = chameleon::sample_backdrop_rgb(
+        state.win_x,
+        state.win_y,
+        scale,
+        capsule_left,
+        CAPSULE_TOP_GAP,
+        state.capsule_w,
+        CAPSULE_IDLE_H,
+    ) else {
+        return false;
+    };
+
+    let next_ema = chameleon::smooth_ema(state.ema_rgb, sample);
+    state.ema_rgb = Some(next_ema);
+    let smoothed = [
+        next_ema[0].round().clamp(0.0, 255.0) as u8,
+        next_ema[1].round().clamp(0.0, 255.0) as u8,
+        next_ema[2].round().clamp(0.0, 255.0) as u8,
+    ];
+
+    // Skip redraw if color delta is below threshold (keeps idle CPU at 0%!)
+    if let Some(prev) = state.last_rendered_rgb {
+        if !chameleon::color_diff_exceeds(prev, smoothed, 4) {
+            return false;
+        }
+    }
+
+    state.last_rendered_rgb = Some(smoothed);
+    state.palette = chameleon::compute_chameleon_palette(smoothed[0], smoothed[1], smoothed[2]);
+    true
+}
+
+fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
+    let wide = to_wide_null(text);
+    let byte_len = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(13, HANDLE(hmem.0));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON::default()) },
+        ..Default::default()
+    };
+    let tip = to_wide_null("Yoomi Island (Native Win32)");
+    let len = tip.len().min(nid.szTip.len());
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    let (theme_mode, ai_enabled) = STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| (s.settings.theme_mode.clone(), s.settings.ai_bridge_enabled))
+            .unwrap_or_else(|| ("chameleon".to_string(), true))
+    });
+
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let flag_if = |cond: bool| MF_STRING | if cond { MF_CHECKED } else { MF_UNCHECKED };
+
+        let _ = AppendMenuW(
+            menu,
+            flag_if(theme_mode == "chameleon"),
+            IDM_THEME_CHAMELEON,
+            w!("主题：变色龙自适应 (chameleon)"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            flag_if(theme_mode == "light"),
+            IDM_THEME_LIGHT,
+            w!("主题：浅色冰透 (light)"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            flag_if(theme_mode == "dark"),
+            IDM_THEME_DARK,
+            w!("主题：深色夜空 (dark)"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            flag_if(ai_enabled),
+            IDM_TOGGLE_AI_BRIDGE,
+            w!("启用本地 AI Bridge"),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, IDM_TEST_NOTIFY, w!("发送测试通知"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_CONFIG, w!("打开配置文件"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_COPY_MCP, w!("复制 Antigravity MCP 配置"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("退出 Yoomi Island"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+    }
+}
+
+fn handle_command(hwnd: HWND, cmd: usize) {
+    match cmd {
+        IDM_THEME_CHAMELEON | IDM_THEME_LIGHT | IDM_THEME_DARK => {
+            let mode = match cmd {
+                IDM_THEME_LIGHT => "light",
+                IDM_THEME_DARK => "dark",
+                _ => "chameleon",
+            };
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    apply_theme_mode(state, mode, true);
+                }
+            });
+        }
+        IDM_TOGGLE_AI_BRIDGE => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let next = !state.settings.ai_bridge_enabled;
+                    state.settings.ai_bridge_enabled = next;
+                    state.bridge_enabled.store(next, Ordering::Relaxed);
+                    let _ = config::save_settings(&state.settings);
+                }
+            });
+        }
+        IDM_TEST_NOTIFY => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    show_notification(state, "原生 Win32 灵动岛已就绪".to_string(), "love", 3200);
+                }
+            });
+        }
+        IDM_OPEN_CONFIG => {
+            let path = config::settings_file_path();
+            if !path.exists() {
+                let _ = config::save_settings(&config::load_settings());
+            }
+            let wide_path = to_wide_null(&path.to_string_lossy());
+            unsafe {
+                let _ = ShellExecuteW(
+                    hwnd,
+                    w!("open"),
+                    PCWSTR(wide_path.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNOACTIVATE,
+                );
+            }
+        }
+        IDM_COPY_MCP => {
+            let snippet = config::build_antigravity_mcp_snippet();
+            copy_text_to_clipboard(hwnd, &snippet);
+        }
+        IDM_EXIT => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_AI_NOTIFY => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let next = state.pending_notify.lock().ok().and_then(|mut g| g.take());
+                    if let Some(n) = next {
+                        show_notification(state, n.message, &n.mood, n.duration_ms);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_THEME => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let next = state.pending_theme.lock().ok().and_then(|mut g| g.take());
+                    if let Some(mode) = next {
+                        apply_theme_mode(state, &mode, true);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_BLINK => {
+                    STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            if state.blink_phase == 0 {
+                                state.blink_phase = 1;
+                                start_anim_timer(state);
+                            }
+                        }
+                    });
+                    schedule_next_blink(hwnd);
+                }
+                TIMER_CHAMELEON => {
+                    STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            if state.settings.theme_mode == "chameleon"
+                                && sample_and_apply_chameleon(state)
+                            {
+                                render_now(state);
+                            }
+                        }
+                    });
+                }
+                TIMER_NOTIFY_END => {
+                    let _ = KillTimer(hwnd, TIMER_NOTIFY_END);
+                    STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.target_w = CAPSULE_IDLE_W;
+                            state.target_text_opacity = 0.0;
+                            state.mood = PetMood::Idle;
+                            start_anim_timer(state);
+                        }
+                    });
+                }
+                TIMER_GAZE => {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        STATE.with(|cell| {
+                            if let Some(state) = cell.borrow_mut().as_mut() {
+                                let scale = state.dpi / 96.0;
+                                let lx = (pt.x - state.win_x) as f32 / scale;
+                                let ly = (pt.y - state.win_y) as f32 / scale;
+                                let cx = WIN_LOGICAL_W * 0.5;
+                                let cy = CAPSULE_TOP_GAP + CAPSULE_IDLE_H * 0.5;
+                                let dx = lx - cx;
+                                let dy = ly - cy;
+                                let half_w = state.capsule_w * 0.5;
+                                let half_h = CAPSULE_IDLE_H * 0.5;
+                                // Distance from capsule edge
+                                let edge_dx = (dx.abs() - half_w).max(0.0);
+                                let edge_dy = (dy.abs() - half_h).max(0.0);
+                                let dist = (edge_dx * edge_dx + edge_dy * edge_dy).sqrt();
+                                let near = dist <= 180.0;
+
+                                if near {
+                                    let p = (1.0 - dist / 180.0).clamp(0.0, 1.0);
+                                    let next_prox = p * p * (3.0 - 2.0 * p); // smoothstep
+                                    let next_dx = (dx / 180.0).clamp(-1.0, 1.0);
+                                    let next_dy = (dy / 120.0).clamp(-1.0, 1.0);
+                                    if !state.last_near
+                                        || (next_prox - state.target_proximity).abs() > 0.015
+                                        || (lx - state.target_cursor_lx).abs() > 1.5
+                                        || (ly - state.target_cursor_ly).abs() > 1.5
+                                    {
+                                        state.last_near = true;
+                                        state.target_proximity = next_prox;
+                                        state.target_eye_dx = next_dx;
+                                        state.target_eye_dy = next_dy;
+                                        state.target_cursor_lx = lx;
+                                        state.target_cursor_ly = ly;
+                                        start_anim_timer(state);
+                                    }
+                                } else if state.last_near {
+                                    state.last_near = false;
+                                    state.target_proximity = 0.0;
+                                    state.target_eye_dx = 0.0;
+                                    state.target_eye_dy = 0.0;
+                                    start_anim_timer(state);
+                                }
+                            }
+                        });
+                    }
+                }
+                TIMER_ANIM => {
+                    STATE.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            state.capsule_w += (state.target_w - state.capsule_w) * 0.24;
+                            state.hover += (state.target_hover - state.hover) * 0.22;
+                            state.proximity += (state.target_proximity - state.proximity) * 0.20;
+                            state.eye_dx += (state.target_eye_dx - state.eye_dx) * 0.24;
+                            state.eye_dy += (state.target_eye_dy - state.eye_dy) * 0.24;
+                            state.cursor_lx += (state.target_cursor_lx - state.cursor_lx) * 0.28;
+                            state.cursor_ly += (state.target_cursor_ly - state.cursor_ly) * 0.28;
+                            state.text_opacity +=
+                                (state.target_text_opacity - state.text_opacity) * 0.26;
+
+                            match state.blink_phase {
+                                1 => {
+                                    state.blink += 0.34;
+                                    if state.blink >= 1.0 {
+                                        state.blink = 1.0;
+                                        state.blink_phase = 2;
+                                    }
+                                }
+                                2 => {
+                                    state.blink -= 0.28;
+                                    if state.blink <= 0.0 {
+                                        state.blink = 0.0;
+                                        state.blink_phase = 0;
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            render_now(state);
+                            stop_anim_timer_if_settled(state);
+                        }
+                    });
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as f32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let scale = state.dpi / 96.0;
+                    let lx = mx / scale;
+                    let ly = my / scale;
+                    let cx = WIN_LOGICAL_W * 0.5;
+                    let cy = CAPSULE_TOP_GAP + CAPSULE_IDLE_H * 0.5;
+                    let inside = lx >= cx - state.capsule_w * 0.5
+                        && lx <= cx + state.capsule_w * 0.5
+                        && ly >= CAPSULE_TOP_GAP
+                        && ly <= CAPSULE_TOP_GAP + CAPSULE_IDLE_H;
+
+                    if inside && !state.hovered {
+                        state.hovered = true;
+                        if state.notify_msg.is_none() {
+                            state.target_hover = 1.0;
+                        }
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+
+                    state.target_eye_dx = ((lx - cx) / 140.0).clamp(-1.0, 1.0);
+                    state.target_eye_dy = ((ly - cy) / 48.0).clamp(-1.0, 1.0);
+                    state.target_cursor_lx = lx;
+                    state.target_cursor_ly = ly;
+                    if inside {
+                        state.target_proximity = 1.0;
+                        state.last_near = true;
+                        start_anim_timer(state);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.hovered = false;
+                    state.target_hover = 0.0;
+                    if state.notify_msg.is_none() {
+                        state.mood = PetMood::Idle;
+                    }
+                    start_anim_timer(state);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            if (lparam.0 & 0xFFFF) as u32 == WM_RBUTTONUP {
+                show_tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            handle_command(hwnd, wparam.0 & 0xFFFF);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            remove_tray_icon(hwnd);
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_BLINK);
+            let _ = KillTimer(hwnd, TIMER_CHAMELEON);
+            let _ = KillTimer(hwnd, TIMER_NOTIFY_END);
+            let _ = KillTimer(hwnd, TIMER_GAZE);
+            STATE.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn main() {
+    // 1. Single-instance mutex
+    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\YoomiIslandNativeSingletonMutex")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return;
+    }
+
+    // 2. Per-Monitor V2 DPI awareness
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
+    let class_name = w!("YoomiIslandNativeWindow");
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            class_name,
+            w!("Yoomi Island"),
+            WS_POPUP,
+            0,
+            0,
+            WIN_LOGICAL_W as i32,
+            WIN_LOGICAL_H as i32,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+    }
+    .expect("CreateWindowExW failed");
+
+    let dpi = unsafe { GetDpiForWindow(hwnd) as f32 }.max(96.0);
+    let scale = dpi / 96.0;
+    let phys_w = (WIN_LOGICAL_W * scale).round() as i32;
+    let phys_h = (WIN_LOGICAL_H * scale).round() as i32;
+    let (win_x, win_y) = compute_top_center(phys_w);
+
+    let settings = config::load_settings();
+    let initial_mode = settings.theme_mode.clone();
+    let initial_palette = match initial_mode.as_str() {
+        "light" => Palette::light(),
+        _ => Palette::dark(),
+    };
+
+    let bridge_enabled = Arc::new(AtomicBool::new(settings.ai_bridge_enabled));
+    let bridge_theme = Arc::new(Mutex::new(initial_mode.clone()));
+    let pending_notify = Arc::new(Mutex::new(None));
+    let pending_theme = Arc::new(Mutex::new(None));
+
+    let renderer = IslandRenderer::new(phys_w, phys_h, dpi).expect("IslandRenderer init failed");
+
+    STATE.with(|cell| {
+        let mut st = AppState {
+            hwnd,
+            renderer,
+            settings,
+            dpi,
+            win_x,
+            win_y,
+            capsule_w: CAPSULE_IDLE_W,
+            target_w: CAPSULE_IDLE_W,
+            hover: 0.0,
+            target_hover: 0.0,
+            hovered: false,
+            proximity: 0.0,
+            target_proximity: 0.0,
+            cursor_lx: WIN_LOGICAL_W * 0.5,
+            cursor_ly: CAPSULE_TOP_GAP + CAPSULE_IDLE_H * 0.5,
+            target_cursor_lx: WIN_LOGICAL_W * 0.5,
+            target_cursor_ly: CAPSULE_TOP_GAP + CAPSULE_IDLE_H * 0.5,
+            blink: 0.0,
+            blink_phase: 0,
+            eye_dx: 0.0,
+            eye_dy: 0.0,
+            target_eye_dx: 0.0,
+            target_eye_dy: 0.0,
+            last_near: false,
+            mood: PetMood::Idle,
+            anim_running: false,
+            notify_msg: None,
+            text_opacity: 0.0,
+            target_text_opacity: 0.0,
+            palette: initial_palette,
+            ema_rgb: None,
+            last_rendered_rgb: None,
+            bridge_enabled: Arc::clone(&bridge_enabled),
+            bridge_theme: Arc::clone(&bridge_theme),
+            pending_notify: Arc::clone(&pending_notify),
+            pending_theme: Arc::clone(&pending_theme),
+        };
+        if initial_mode == "chameleon" {
+            sample_and_apply_chameleon(&mut st);
+        }
+        render_now(&mut st);
+        *cell.borrow_mut() = Some(st);
+    });
+
+    // Start local 127.0.0.1 Bearer AI Bridge (compatible with yoomi-cli.exe)
+    ai_bridge::start_ai_bridge(BridgeContext {
+        hwnd_raw: hwnd.0 as isize,
+        enabled: bridge_enabled,
+        theme_mode: bridge_theme,
+        pending_notify,
+        pending_theme,
+    });
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    add_tray_icon(hwnd);
+    schedule_next_blink(hwnd);
+    sync_chameleon_timer(hwnd, &initial_mode);
+    unsafe {
+        SetTimer(hwnd, TIMER_GAZE, 60, None);
+    }
+
+    // Blocking GetMessageW loop (0% idle CPU!)
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
