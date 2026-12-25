@@ -476,14 +476,8 @@ fn run_windows_watcher(
                 .unwrap_or_else(|_| (DEFAULT_WINDOW_WIDTH * scale).round() as i32);
 
             if let Some(bounds) = get_monitor_bounds(&window) {
-                let (target_x, target_y) =
-                    compute_target_window_pos(&bounds, win_phys_w, last_fullscreen);
                 let cur_pos = window.outer_position().ok();
-                let pos_drifted = cur_pos
-                    .map(|p| p.x != target_x || p.y != target_y)
-                    .unwrap_or(true);
-
-                if cached_bounds != Some(bounds) || pos_drifted {
+                if cached_bounds != Some(bounds) {
                     if let Some((nx, ny, nb)) = position_window_for_mode(&window, last_fullscreen) {
                         win_x = nx as f64;
                         win_y = ny as f64;

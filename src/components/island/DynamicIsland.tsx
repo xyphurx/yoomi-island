@@ -691,6 +691,34 @@ export function DynamicIsland({
         style={{
           pointerEvents: islandState === 'fullscreen-strip' ? 'none' : 'auto',
         }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          const tag = (e.target as HTMLElement | null)?.tagName;
+          if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'A') return;
+          const startX = e.screenX;
+          const startY = e.screenY;
+          let started = false;
+          const onMove = (ev: PointerEvent) => {
+            if (started) return;
+            if (Math.abs(ev.screenX - startX) >= 5 || Math.abs(ev.screenY - startY) >= 5) {
+              started = true;
+              cleanup();
+              (window as unknown as { __yoomiSuppressClickUntil?: number }).__yoomiSuppressClickUntil =
+                Date.now() + 300;
+              void import('@tauri-apps/api/window')
+                .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+                .catch(() => {});
+            }
+          };
+          const cleanup = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', cleanup);
+            window.removeEventListener('pointercancel', cleanup);
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', cleanup);
+          window.addEventListener('pointercancel', cleanup);
+        }}
       >
         {/* Fullscreen soft color strip fill (pure opacity transition, 0% filter repaint) */}
         <div className="di-capsule__strip" aria-hidden="true" />
@@ -707,7 +735,13 @@ export function DynamicIsland({
           inert={islandState !== 'mini'}
           onPointerEnter={handleMiniEnter}
           onPointerLeave={handleMiniLeave}
-          onClick={() => handleRequestState('compact')}
+          onClick={() => {
+            const until =
+              (window as unknown as { __yoomiSuppressClickUntil?: number })
+                .__yoomiSuppressClickUntil ?? 0;
+            if (Date.now() < until) return;
+            handleRequestState('compact');
+          }}
         >
           <span className={`di-mini-pet-wrap ${toast ? 'is-hidden' : ''}`}>
             <YoomiPet

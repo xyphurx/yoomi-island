@@ -32,7 +32,9 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
@@ -45,7 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HICON, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::Foundation::RECT;
@@ -104,6 +107,10 @@ struct AppState {
     panel_rows: Vec<PanelNoteRow>,
     hovered_row: Option<usize>,
     copied_row: Option<usize>,
+    drag_down: bool,
+    dragging: bool,
+    drag_start_cursor: (i32, i32),
+    drag_start_win: (i32, i32),
     hover: f32,
     target_hover: f32,
     hovered: bool,
@@ -919,7 +926,36 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(1)
         }
+        WM_LBUTTONDOWN => {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.drag_down = true;
+                        state.dragging = false;
+                        state.drag_start_cursor = (pt.x, pt.y);
+                        state.drag_start_win = (state.win_x, state.win_y);
+                    }
+                });
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let was_dragging = STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    let d = state.dragging;
+                    state.drag_down = false;
+                    state.dragging = false;
+                    d
+                } else {
+                    false
+                }
+            });
+            if was_dragging {
+                return LRESULT(0);
+            }
             let mx = (lparam.0 & 0xFFFF) as i16 as f32;
             let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|cell| {
@@ -1030,6 +1066,30 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let handled_drag = STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    if state.drag_down {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let dx = pt.x - state.drag_start_cursor.0;
+                            let dy = pt.y - state.drag_start_cursor.1;
+                            if !state.dragging && (dx.abs() >= 5 || dy.abs() >= 5) {
+                                state.dragging = true;
+                            }
+                            if state.dragging {
+                                state.win_x = state.drag_start_win.0 + dx;
+                                state.win_y = state.drag_start_win.1 + dy;
+                                render_now(state);
+                            }
+                        }
+                        return true;
+                    }
+                }
+                false
+            });
+            if handled_drag {
+                return LRESULT(0);
+            }
             let mx = (lparam.0 & 0xFFFF) as i16 as f32;
             let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             STATE.with(|cell| {
@@ -1223,6 +1283,10 @@ fn main() {
             panel_rows: Vec::new(),
             hovered_row: None,
             copied_row: None,
+            drag_down: false,
+            dragging: false,
+            drag_start_cursor: (0, 0),
+            drag_start_win: (0, 0),
             hover: 0.0,
             target_hover: 0.0,
             hovered: false,
